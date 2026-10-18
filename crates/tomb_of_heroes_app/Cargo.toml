@@ -76,7 +76,6 @@ bevy = { version = "0.15", default-features = false, features = [
 # Métadonnées Android pour cargo-apk
 # ──────────────────────────────────────────────────────────────────────────────
 [package.metadata.android]
-version_name = "0.1.0+build.1"
 version_code = 1
 package = "com.tombofheroes.tactical"
 label = "Tomb of Heroes"
