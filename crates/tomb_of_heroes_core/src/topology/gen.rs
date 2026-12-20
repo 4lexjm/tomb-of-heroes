@@ -158,6 +158,15 @@ fn try_generate_single_dungeon(
     config: &DungeonGeneratorConfig,
     topo_config: &TopologyConfig,
 ) -> Result<GeneratedDungeon, NavigationError> {
+    if config.width < 4
+        || config.height < 4
+        || config.floors == 0
+        || config.min_room_dim == 0
+        || config.max_room_dim < config.min_room_dim
+    {
+        return Err(NavigationError::OutOfBounds);
+    }
+
     let mut dungeon_grid = DungeonGrid::new();
     let mut floor_rooms = Vec::new();
     let mut all_links = Vec::new();
@@ -262,11 +271,13 @@ fn try_generate_single_dungeon(
             let room = RoomRect::new(rx, ry, rx + rw, ry + rh);
 
             // Carve room
+            let area = (room.max_x - room.min_x + 1).saturating_mul(room.max_y - room.min_y + 1);
             for x in room.min_x..=room.max_x {
                 for y in room.min_y..=room.max_y {
                     let coord = GridCoord::new(x as i32, y as i32);
                     let _ = floor_grid.set_passable(coord, true);
                     let _ = floor_grid.set_opacity(coord, TileOpacity::Transparent);
+                    let _ = floor_grid.set_room_area(coord, area);
                 }
             }
             rooms.push(room);
@@ -351,9 +362,26 @@ fn try_generate_single_dungeon(
         dungeon_grid.add_link(link);
         all_links.push(link);
 
-        // Add 1 Pitfall
-        let pit_room = &rooms_src[0];
-        let pit_pos = GridCoord::new(pit_room.min_x as i32 + 1, pit_room.min_y as i32 + 1);
+        // Add 1 Pitfall (avoid placing on spawn or stairs)
+        let pit_room = if rooms_src.len() > 1 {
+            &rooms_src[1]
+        } else {
+            &rooms_src[0]
+        };
+        let mut pit_pos = GridCoord::new(pit_room.min_x as i32 + 1, pit_room.min_y as i32 + 1);
+        let spawn_center = rooms_src[0].center();
+        if pit_pos == stairs_pos || (f == 0 && pit_pos == spawn_center) {
+            let alt = GridCoord::new(pit_room.min_x as i32 + 2, pit_room.min_y as i32 + 1);
+            if pit_room.contains(alt) && alt != stairs_pos && (f != 0 || alt != spawn_center) {
+                pit_pos = alt;
+            } else {
+                let alt2 = GridCoord::new(pit_room.min_x as i32 + 1, pit_room.min_y as i32 + 2);
+                if pit_room.contains(alt2) && alt2 != stairs_pos && (f != 0 || alt2 != spawn_center)
+                {
+                    pit_pos = alt2;
+                }
+            }
+        }
         if let Some(dst_floor) = dungeon_grid.floor_mut(f_dst) {
             let _ = dst_floor.set_passable(pit_pos, true);
             let _ = dst_floor.set_opacity(pit_pos, TileOpacity::Transparent);

@@ -10,7 +10,7 @@ use crate::id::LogicId;
 use crate::necro::corpse::Corpse;
 use crate::necro::error::NecroError;
 
-pub use crate::topology::GridCoord;
+pub use crate::topology::{FloorId, GridCoord, WorldCoord};
 
 /// Ordered 8-directional neighbor offsets for deterministic sliding resolution.
 const SLIDE_OFFSETS: [(i32, i32); 8] = [
@@ -31,9 +31,9 @@ const SLIDE_OFFSETS: [(i32, i32); 8] = [
 pub struct CorpseRegistry {
     /// Corpse instances indexed by their stable LogicId and current grid position.
     corpses: BTreeMap<LogicId, (GridCoord, Corpse)>,
-    /// Corpse identifiers present on each tile.
+    /// Corpse identifiers present on each world tile.
     #[serde(with = "tile_corpses_serde")]
-    tile_corpses: BTreeMap<GridCoord, Vec<LogicId>>,
+    tile_corpses: BTreeMap<WorldCoord, Vec<LogicId>>,
 }
 
 mod tile_corpses_serde {
@@ -41,23 +41,23 @@ mod tile_corpses_serde {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<S>(
-        map: &BTreeMap<GridCoord, Vec<LogicId>>,
+        map: &BTreeMap<WorldCoord, Vec<LogicId>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        let vec: Vec<(&GridCoord, &Vec<LogicId>)> = map.iter().collect();
+        let vec: Vec<(&WorldCoord, &Vec<LogicId>)> = map.iter().collect();
         vec.serialize(serializer)
     }
 
     pub fn deserialize<'de, D>(
         deserializer: D,
-    ) -> Result<BTreeMap<GridCoord, Vec<LogicId>>, D::Error>
+    ) -> Result<BTreeMap<WorldCoord, Vec<LogicId>>, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let vec: Vec<(GridCoord, Vec<LogicId>)> = Vec::deserialize(deserializer)?;
+        let vec: Vec<(WorldCoord, Vec<LogicId>)> = Vec::deserialize(deserializer)?;
         Ok(vec.into_iter().collect())
     }
 }
@@ -72,15 +72,27 @@ impl CorpseRegistry {
         }
     }
 
-    /// Returns the number of corpses located at the given grid coordinate.
+    /// Returns the number of corpses located at the given grid coordinate on Floor 0.
     #[must_use]
     pub fn corpse_count_at(&self, coord: GridCoord) -> usize {
+        self.corpse_count_at_world(WorldCoord::new(FloorId(0), coord))
+    }
+
+    /// Returns the number of corpses located at the given world coordinate.
+    #[must_use]
+    pub fn corpse_count_at_world(&self, coord: WorldCoord) -> usize {
         self.tile_corpses.get(&coord).map_or(0, Vec::len)
     }
 
-    /// Returns the identifiers of corpses located at the given coordinate.
+    /// Returns the identifiers of corpses located at the given coordinate on Floor 0.
     #[must_use]
     pub fn corpses_at(&self, coord: GridCoord) -> &[LogicId] {
+        self.corpses_at_world(WorldCoord::new(FloorId(0), coord))
+    }
+
+    /// Returns the identifiers of corpses located at the given world coordinate.
+    #[must_use]
+    pub fn corpses_at_world(&self, coord: WorldCoord) -> &[LogicId] {
         self.tile_corpses.get(&coord).map_or(&[], Vec::as_slice)
     }
 
@@ -106,22 +118,32 @@ impl CorpseRegistry {
         is_passable: impl Fn(GridCoord) -> bool,
     ) -> Result<GridCoord, NecroError> {
         let max_cap = config.max_per_tile as usize;
+        let floor = corpse.floor;
+        let id = corpse.corpse_id;
+
+        if self.corpses.contains_key(&id) {
+            self.remove_corpse(id);
+        }
 
         // 1. Check if the target tile has available capacity
-        let dest = if is_passable(target) && self.corpse_count_at(target) < max_cap {
+        let dest = if is_passable(target)
+            && self.corpse_count_at_world(WorldCoord::new(floor, target)) < max_cap
+        {
             target
         } else {
             // 2. Slide to adjacent neighbor (radius 1)
             let mut found = None;
             for &(dx, dy) in &SLIDE_OFFSETS {
                 let candidate = GridCoord::new(target.x + dx, target.y + dy);
-                if is_passable(candidate) && self.corpse_count_at(candidate) < max_cap {
+                if is_passable(candidate)
+                    && self.corpse_count_at_world(WorldCoord::new(floor, candidate)) < max_cap
+                {
                     found = Some(candidate);
                     break;
                 }
             }
 
-            // 3. If radius 1 is full, search radius 2
+            // 3. If radius 1 is full, search radius 2..=3
             if found.is_none() {
                 for r in 2_i32..=3_i32 {
                     for dy in -r..=r {
@@ -129,7 +151,8 @@ impl CorpseRegistry {
                             if dx.abs().max(dy.abs()) == r {
                                 let candidate = GridCoord::new(target.x + dx, target.y + dy);
                                 if is_passable(candidate)
-                                    && self.corpse_count_at(candidate) < max_cap
+                                    && self.corpse_count_at_world(WorldCoord::new(floor, candidate))
+                                        < max_cap
                                 {
                                     found = Some(candidate);
                                     break;
@@ -153,9 +176,11 @@ impl CorpseRegistry {
         };
 
         // 4. Register corpse at destination coordinate
-        let id = corpse.corpse_id;
         self.corpses.insert(id, (dest, corpse));
-        self.tile_corpses.entry(dest).or_default().push(id);
+        self.tile_corpses
+            .entry(WorldCoord::new(floor, dest))
+            .or_default()
+            .push(id);
 
         Ok(dest)
     }
@@ -180,10 +205,11 @@ impl CorpseRegistry {
     /// Removes a corpse from the registry and frees its tile slot.
     pub fn remove_corpse(&mut self, id: LogicId) -> Option<Corpse> {
         let (pos, corpse) = self.corpses.remove(&id)?;
-        if let Some(list) = self.tile_corpses.get_mut(&pos) {
+        let world_pos = WorldCoord::new(corpse.floor, pos);
+        if let Some(list) = self.tile_corpses.get_mut(&world_pos) {
             list.retain(|&entry_id| entry_id != id);
             if list.is_empty() {
-                self.tile_corpses.remove(&pos);
+                self.tile_corpses.remove(&world_pos);
             }
         }
         Some(corpse)

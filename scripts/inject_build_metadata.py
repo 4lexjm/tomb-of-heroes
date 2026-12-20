@@ -22,9 +22,9 @@ def get_workspace_version(cargo_toml_path: Path) -> str:
     return m.group(1)
 
 
-def update_android_manifest(app_cargo_toml_path: Path, build_num: int, full_version: str) -> None:
+def update_android_manifest(app_cargo_toml_path: Path, build_num: int) -> None:
     content = app_cargo_toml_path.read_text(encoding="utf-8")
-    
+
     # Check if version_code already exists under [package.metadata.android]
     if re.search(r'version_code\s*=', content):
         content = re.sub(r'version_code\s*=\s*\d+', f'version_code = {build_num}', content)
@@ -35,18 +35,8 @@ def update_android_manifest(app_cargo_toml_path: Path, build_num: int, full_vers
             content
         )
 
-    # Check if version_name already exists under [package.metadata.android]
-    if re.search(r'version_name\s*=', content):
-        content = re.sub(r'version_name\s*=\s*"[^"]*"', f'version_name = "{full_version}"', content)
-    else:
-        content = re.sub(
-            r'(\[package\.metadata\.android\])',
-            f'\\1\nversion_name = "{full_version}"',
-            content
-        )
-
     app_cargo_toml_path.write_text(content, encoding="utf-8")
-    print(f"Updated Android metadata in {app_cargo_toml_path}: versionCode={build_num}, versionName={full_version}")
+    print(f"Updated Android metadata in {app_cargo_toml_path}: versionCode={build_num}")
 
 
 def update_ios_plist(plist_path: Path, build_num: int, base_version: str) -> None:
@@ -86,7 +76,7 @@ def main() -> int:
 
     print(f"Injecting build metadata: Base={base_ver}, BuildNumber={args.build_number}, Full={full_ver}")
 
-    update_android_manifest(app_cargo, args.build_number, full_ver)
+    update_android_manifest(app_cargo, args.build_number)
     update_ios_plist(ios_plist, args.build_number, base_ver)
 
     return 0

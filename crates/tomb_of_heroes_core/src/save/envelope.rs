@@ -110,6 +110,9 @@ pub fn pack_world(
     })
 }
 
+/// Maximum allowed uncompressed save payload size (64 MiB).
+pub const MAX_UNCOMPRESSED_SAVE_SIZE: u32 = 64 * 1024 * 1024;
+
 /// Unpacks a `SaveEnvelope` into a `LogicWorld`.
 ///
 /// Follows the strict validation pipeline:
@@ -133,6 +136,16 @@ pub fn unpack_world(envelope: &SaveEnvelope) -> Result<LogicWorld, SaveError> {
     // 2. Empty payload check
     if envelope.payload.is_empty() {
         return Err(SaveError::EmptyPayload);
+    }
+
+    // 2b. Format version and uncompressed size sanity check
+    if envelope.header.format_version != SAVE_FORMAT_VERSION_V1 {
+        return Err(SaveError::UnsupportedVersion(
+            envelope.header.format_version,
+        ));
+    }
+    if envelope.header.uncompressed_size > MAX_UNCOMPRESSED_SAVE_SIZE {
+        return Err(SaveError::SizeMismatch);
     }
 
     // 3. Compressed size match check
@@ -161,7 +174,10 @@ pub fn unpack_world(envelope: &SaveEnvelope) -> Result<LogicWorld, SaveError> {
     let world: LogicWorld = serde_json::from_slice(&decompressed)
         .map_err(|e| SaveError::DeserializationFailed(e.to_string()))?;
 
-    // 8. Recalculate and verify StateHash integrity
+    // 8. Recalculate and verify StateHash and save_tick integrity
+    if world.current_tick().as_u64() != envelope.header.save_tick {
+        return Err(SaveError::IntegrityViolation);
+    }
     if world.state_hash().as_u64() != envelope.header.state_hash {
         return Err(SaveError::IntegrityViolation);
     }

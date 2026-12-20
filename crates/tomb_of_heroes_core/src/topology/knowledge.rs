@@ -104,6 +104,10 @@ impl HeroKnowledgeMap {
     /// Manually sets the visibility state of a tile.
     pub fn set_visibility(&mut self, coord: GridCoord, state: TileVisibility) {
         self.visibility.insert(coord, state);
+        if state != TileVisibility::Unexplored {
+            self.explored_tiles
+                .insert(WorldCoord::new(self.floor, coord));
+        }
     }
 
     /// Checks if a tile is remembered as passable.
@@ -180,6 +184,8 @@ impl HeroKnowledgeMap {
         // Transition current FOV tiles to InSight and verify state synchronization
         for &coord in &visible_tiles {
             self.visibility.insert(coord, TileVisibility::InSight);
+            self.explored_tiles
+                .insert(WorldCoord::new(self.floor, coord));
 
             let actual_passable = grid.is_passable(WorldCoord::new(self.floor, coord));
 
@@ -264,7 +270,9 @@ impl HeroKnowledgeMap {
         g_scores.insert(start, 0);
         open_set.push(Node {
             cost: 0,
-            heuristic: start.manhattan_distance(goal),
+            heuristic: start
+                .manhattan_distance(goal)
+                .saturating_mul(config.orthogonal_step_cost),
             coord: start,
         });
 
@@ -304,7 +312,9 @@ impl HeroKnowledgeMap {
                     came_from.insert(neighbor, current.coord);
                     open_set.push(Node {
                         cost: tentative_g,
-                        heuristic: neighbor.manhattan_distance(goal),
+                        heuristic: neighbor
+                            .manhattan_distance(goal)
+                            .saturating_mul(config.orthogonal_step_cost),
                         coord: neighbor,
                     });
                 }

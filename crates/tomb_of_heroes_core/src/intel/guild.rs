@@ -62,7 +62,34 @@ pub struct GuildIntelRegister {
     /// Aggregated known dungeon tiles.
     pub known_tiles: BTreeSet<WorldCoord>,
     /// Identified traps mapped by location.
+    #[serde(with = "known_traps_serde")]
     pub known_traps: BTreeMap<WorldCoord, TrapIntelRecord>,
+}
+
+mod known_traps_serde {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S>(
+        map: &BTreeMap<WorldCoord, TrapIntelRecord>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let vec: Vec<(&WorldCoord, &TrapIntelRecord)> = map.iter().collect();
+        vec.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<WorldCoord, TrapIntelRecord>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let vec: Vec<(WorldCoord, TrapIntelRecord)> = Vec::deserialize(deserializer)?;
+        Ok(vec.into_iter().collect())
+    }
 }
 
 impl GuildIntelRegister {

@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 ///
 /// 0 represents the upper entrance level, with increasing values descending
 /// into deeper subterranean depths.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct FloorId(pub u8);
 
 impl fmt::Display for FloorId {
@@ -31,7 +33,9 @@ impl From<FloorId> for u8 {
 }
 
 /// Signed 2D discrete grid coordinate on an individual floor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct GridCoord {
     /// Horizontal X coordinate (positive East, negative West).
     pub x: i32,
@@ -106,7 +110,9 @@ pub fn dist_sq(a: GridCoord, b: GridCoord) -> u64 {
 }
 
 /// Full 2.5D world coordinate identifying floor and 2D grid position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct WorldCoord {
     /// Floor identifier.
     pub floor: FloorId,

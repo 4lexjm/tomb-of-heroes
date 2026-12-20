@@ -1,10 +1,17 @@
 //! Bevy plugin architecture module.
 
 use bevy::app::{App, Plugin, Update};
+use tomb_of_heroes_core::config::TopologyConfig;
+use tomb_of_heroes_core::necro::{Corpse, CorpseState, HeroClass};
+use tomb_of_heroes_core::rng::DungeonMasterSeed;
+use tomb_of_heroes_core::topology::gen::{generate_procedural_dungeon, DungeonGeneratorConfig};
+use tomb_of_heroes_core::topology::{FloorId, GridCoord};
 
 use crate::camera::PixelCameraPlugin;
 use crate::render::{EntityRenderPlugin, TilemapRenderPlugin};
-use crate::simulation::{advance_simulation_system, FixedTickAccumulator, WorldSimulation};
+use crate::simulation::{
+    advance_simulation_system, ChronoTimelineResource, FixedTickAccumulator, WorldSimulation,
+};
 use crate::ui::HudPlugin;
 use crate::viewport::ViewportGeometry;
 
@@ -19,96 +26,87 @@ impl Plugin for SimulationPlugin {
         }
         if !app.world().contains_resource::<WorldSimulation>() {
             let mut sim = WorldSimulation::default();
-            populate_default_scenario(&mut sim);
+            initialize_new_campaign(&mut sim, DungeonMasterSeed(42));
             app.insert_resource(sim);
+        }
+        if !app.world().contains_resource::<ChronoTimelineResource>() {
+            let chrono = ChronoTimelineResource::new_for_world(
+                app.world().resource::<WorldSimulation>().world(),
+            );
+            app.insert_resource(chrono);
         }
         app.add_systems(Update, advance_simulation_system);
     }
 }
 
-/// Populates default heroes and fallen adventurers for visual demonstration and inspection.
-fn populate_default_scenario(sim: &mut WorldSimulation) {
-    use tomb_of_heroes_core::chrono::memory::ChronoHero;
-    use tomb_of_heroes_core::config::TopologyConfig;
-    use tomb_of_heroes_core::necro::{Corpse, CorpseState, HeroClass};
-    use tomb_of_heroes_core::rng::DungeonMasterSeed;
-    use tomb_of_heroes_core::topology::gen::{generate_procedural_dungeon, DungeonGeneratorConfig};
-    use tomb_of_heroes_core::topology::{FloorId, GridCoord, WorldCoord};
-
+/// Initializes a new campaign dungeon layout and starting corpse props for `Preparation` phase.
+///
+/// Conforms to `SPEC-REQ-WAVE-001`: no hostile living heroes spawn during preparation.
+pub fn initialize_new_campaign(sim: &mut WorldSimulation, seed: DungeonMasterSeed) {
     let gen_config = DungeonGeneratorConfig::default();
     let topo_config = TopologyConfig::default();
-    let seed = DungeonMasterSeed(42);
 
-    let dungeon_gen = match generate_procedural_dungeon(seed, &gen_config, &topo_config) {
+    let spawn_coord = match generate_procedural_dungeon(seed, &gen_config, &topo_config) {
         Ok(gen) => {
-            *sim.world_mut().dungeon_mut() = gen.grid.clone();
-            Some(gen)
+            let spawn = gen.spawn_point.coord;
+            sim.world_mut().apply_generated_dungeon(gen);
+            spawn
         }
-        Err(_) => None,
+        Err(_) => GridCoord::new(6, 6),
     };
 
-    let spawn_coord = dungeon_gen
-        .as_ref()
-        .map(|g| g.spawn_point.coord)
-        .unwrap_or(GridCoord::new(6, 6));
-
-    // Hero 1: Frontline Warrior
-    if let Ok(id) = sim.allocate_id() {
-        let hero = ChronoHero::new_ordinary(
-            id,
-            HeroClass::Warrior,
-            WorldCoord::new(FloorId(0), spawn_coord),
-        );
-        sim.register_hero(hero);
+    // Locate passable tiles near spawn_point on Floor 0 for starting corpses
+    let floor_id = sim.spawn_point().floor;
+    let offsets = [
+        (1, 0),
+        (0, 1),
+        (-1, 0),
+        (0, -1),
+        (1, 1),
+        (-1, 1),
+        (1, -1),
+        (-1, -1),
+    ];
+    let mut passable_spots = Vec::new();
+    for (dx, dy) in offsets {
+        let candidate = GridCoord::new(spawn_coord.x + dx, spawn_coord.y + dy);
+        if sim
+            .dungeon()
+            .floor(floor_id)
+            .is_some_and(|f| f.is_passable(candidate))
+        {
+            passable_spots.push(candidate);
+        }
     }
-    // Hero 2: Chrono-aware Mage
-    if let Ok(id) = sim.allocate_id() {
-        let mage_coord = GridCoord::new(spawn_coord.x + 1, spawn_coord.y);
-        let hero =
-            ChronoHero::new_aware(id, HeroClass::Mage, WorldCoord::new(FloorId(0), mage_coord));
-        sim.register_hero(hero);
+    if passable_spots.is_empty() {
+        passable_spots.push(spawn_coord);
     }
 
     let corpse_cfg = sim.config().corpse;
+    let spot1 = passable_spots[0];
+    let spot2 = passable_spots.get(1).copied().unwrap_or(spot1);
 
-    // Corpse 1: Intact Rogue corpse
+    // Corpse 1: Intact Rogue corpse (can be raised into a minion immediately)
     if let Ok(id) = sim.allocate_id() {
         if let Ok(src) = sim.allocate_id() {
-            let mut corpse = Corpse::new(id, src, HeroClass::Rogue, sim.config());
+            let mut corpse =
+                Corpse::new_on_floor(id, src, HeroClass::Rogue, floor_id, sim.config());
             corpse.state = CorpseState::Intact;
-            let _ = sim.corpses_mut().place_corpse(
-                corpse,
-                GridCoord::new(spawn_coord.x + 2, spawn_coord.y),
-                &corpse_cfg,
-            );
+            let _ = sim.corpses_mut().place_corpse(corpse, spot1, &corpse_cfg);
         }
     }
     // Corpse 2: Damaged Cleric corpse
     if let Ok(id) = sim.allocate_id() {
         if let Ok(src) = sim.allocate_id() {
-            let mut corpse = Corpse::new(id, src, HeroClass::Cleric, sim.config());
+            let mut corpse =
+                Corpse::new_on_floor(id, src, HeroClass::Cleric, floor_id, sim.config());
             corpse.state = CorpseState::Damaged;
             corpse.structural_hp = 20;
-            let _ = sim.corpses_mut().place_corpse(
-                corpse,
-                GridCoord::new(spawn_coord.x, spawn_coord.y + 1),
-                &corpse_cfg,
-            );
+            let _ = sim.corpses_mut().place_corpse(corpse, spot2, &corpse_cfg);
         }
     }
-    // Corpse 3: Bones / Destroyed
-    if let Ok(id) = sim.allocate_id() {
-        if let Ok(src) = sim.allocate_id() {
-            let mut corpse = Corpse::new(id, src, HeroClass::Warrior, sim.config());
-            corpse.state = CorpseState::Destroyed;
-            corpse.structural_hp = 0;
-            let _ = sim.corpses_mut().place_corpse(
-                corpse,
-                GridCoord::new(spawn_coord.x + 1, spawn_coord.y + 1),
-                &corpse_cfg,
-            );
-        }
-    }
+
+    let _ = FloorId(0);
 }
 
 /// Plugin managing viewport scaling and letterboxing.

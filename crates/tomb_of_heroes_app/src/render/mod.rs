@@ -10,7 +10,7 @@ use bevy::ecs::change_detection::DetectChanges;
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::event::EventReader;
-use bevy::ecs::query::With;
+use bevy::ecs::query::{With, Without};
 use bevy::ecs::system::{Commands, Query, Res, ResMut, Resource};
 use bevy::image::Image;
 use bevy::input::mouse::MouseButton;
@@ -26,7 +26,10 @@ use bevy::transform::components::{GlobalTransform, Transform};
 use bevy::window::{PrimaryWindow, Window};
 use bevy_egui::EguiContexts;
 
+use tomb_of_heroes_core::chrono::memory::HeroState;
+use tomb_of_heroes_core::combat::TrapType;
 use tomb_of_heroes_core::config::TopologyConfig;
+use tomb_of_heroes_core::necro::UndeadKind;
 use tomb_of_heroes_core::rng::DungeonMasterSeed;
 use tomb_of_heroes_core::topology::gen::{generate_procedural_dungeon, DungeonGeneratorConfig};
 use tomb_of_heroes_core::topology::links::VerticalLinkKind;
@@ -97,6 +100,26 @@ pub struct VisualFogTile {
 /// Tag component identifying the active tactical selection cursor.
 #[derive(Component, Debug, Clone, Copy, Default)]
 pub struct VisualCursor;
+
+/// Tag component identifying rendered trap entities on the active floor.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VisualTrapEntity(pub WorldCoord);
+
+/// Tag component identifying the Dungeon Heart sanctuary sprite.
+#[derive(Component, Debug, Clone, Copy, Default)]
+pub struct VisualHeartEntity;
+
+/// Flag resource signaling that the tilemap mesh needs to be rebuilt.
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TilemapDirty(pub bool);
+
+/// Tracks active touch gestures so drag-pans are not misinterpreted as selection taps.
+#[derive(Resource, Debug, Default, Clone)]
+pub struct TouchTapTracker {
+    starts: Vec<(u64, Vec2)>,
+    moved_too_far: Vec<u64>,
+    multi_touch: bool,
+}
 
 /// Shared handles to the procedural sprite atlas texture and layout.
 #[derive(Resource, Debug, Clone)]
@@ -217,6 +240,12 @@ impl Plugin for TilemapRenderPlugin {
         if !app.world().contains_resource::<GuildIntelResource>() {
             app.init_resource::<GuildIntelResource>();
         }
+        if !app.world().contains_resource::<TilemapDirty>() {
+            app.init_resource::<TilemapDirty>();
+        }
+        if !app.world().contains_resource::<TouchTapTracker>() {
+            app.init_resource::<TouchTapTracker>();
+        }
 
         app.add_systems(Startup, setup_tilemap_system);
         app.add_systems(
@@ -251,11 +280,22 @@ pub fn setup_tilemap_system(
     images: Option<ResMut<Assets<Image>>>,
     texture_atlas_layouts: Option<ResMut<Assets<TextureAtlasLayout>>>,
     active_floor: Res<ActiveFloor>,
-    topology: Res<DungeonTopologyResource>,
+    mut topology: ResMut<DungeonTopologyResource>,
+    simulation: Option<Res<WorldSimulation>>,
 ) {
     let (Some(mut images), Some(mut texture_atlas_layouts)) = (images, texture_atlas_layouts)
     else {
         return;
+    };
+
+    // Synchronize topology from simulation if simulation holds a generated dungeon
+    let heart_pos = if let Some(ref sim) = simulation {
+        if !sim.dungeon().floors().is_empty() {
+            topology.dungeon = sim.dungeon().clone();
+        }
+        Some(sim.heart().position)
+    } else {
+        None
     };
 
     // Ensure procedural sprite sheet exists on disk for external tools / debug
@@ -303,7 +343,13 @@ pub fn setup_tilemap_system(
     commands.insert_resource(tool_icons);
 
     // Spawn tiles for active floor
-    spawn_floor_tiles(&mut commands, &atlas, active_floor.0, &topology.dungeon);
+    spawn_floor_tiles(
+        &mut commands,
+        &atlas,
+        active_floor.0,
+        &topology.dungeon,
+        heart_pos,
+    );
 
     // Spawn tactical selection cursor (initially hidden)
     commands.spawn((
@@ -327,6 +373,7 @@ fn spawn_floor_tiles(
     atlas: &SpriteAtlasResource,
     floor_id: FloorId,
     dungeon: &DungeonGrid,
+    heart_pos: Option<WorldCoord>,
 ) {
     let Some(floor_grid) = dungeon.floor(floor_id) else {
         return;
@@ -360,7 +407,7 @@ fn spawn_floor_tiles(
                             (SpriteIndex::SanctifiedFloor.index(), Z_FLOOR)
                         }
                     }
-                } else if floor_id == FloorId(2) && coord.x == 12 && coord.y == 12 {
+                } else if heart_pos == Some(world_coord) {
                     (SpriteIndex::SanctifiedFloor.index(), Z_FLOOR)
                 } else {
                     (SpriteIndex::FloorTile.index(), Z_FLOOR)
@@ -409,20 +456,32 @@ fn spawn_floor_tiles(
     }
 }
 
-/// Rebuilds tilemap when the active floor changes.
+/// Rebuilds tilemap when the active floor changes or the tilemap is flagged dirty.
+#[allow(clippy::too_many_arguments)]
 pub fn update_tilemap_on_floor_change_system(
     mut commands: Commands,
     active_floor: Res<ActiveFloor>,
     atlas_res: Option<Res<SpriteAtlasResource>>,
-    topology: Res<DungeonTopologyResource>,
+    mut topology: ResMut<DungeonTopologyResource>,
+    simulation: Option<Res<WorldSimulation>>,
+    mut tilemap_dirty: ResMut<TilemapDirty>,
     tile_query: Query<(Entity, &VisualTile)>,
     fog_query: Query<(Entity, &VisualFogTile)>,
 ) {
-    if !active_floor.is_changed() {
+    if !active_floor.is_changed() && !tilemap_dirty.0 {
         return;
     }
     let Some(atlas) = atlas_res else {
         return;
+    };
+
+    let heart_pos = if let Some(ref sim) = simulation {
+        if !sim.dungeon().floors().is_empty() {
+            topology.dungeon = sim.dungeon().clone();
+        }
+        Some(sim.heart().position)
+    } else {
+        None
     };
 
     // Despawn previous floor tiles
@@ -434,7 +493,14 @@ pub fn update_tilemap_on_floor_change_system(
     }
 
     // Spawn new floor tiles
-    spawn_floor_tiles(&mut commands, &atlas, active_floor.0, &topology.dungeon);
+    spawn_floor_tiles(
+        &mut commands,
+        &atlas,
+        active_floor.0,
+        &topology.dungeon,
+        heart_pos,
+    );
+    tilemap_dirty.0 = false;
 }
 
 /// Updates fog of war and intel overlay visibility on the dungeon.
@@ -444,6 +510,7 @@ pub fn update_fog_and_intel_overlay_system(
     active_floor: Res<ActiveFloor>,
     _knowledge_res: Res<HeroKnowledgeResource>,
     intel_res: Res<GuildIntelResource>,
+    simulation: Option<Res<WorldSimulation>>,
     mut fog_query: Query<(&VisualFogTile, &mut Sprite, &mut Visibility)>,
 ) {
     for (fog_tile, mut sprite, mut visibility) in &mut fog_query {
@@ -454,7 +521,11 @@ pub fn update_fog_and_intel_overlay_system(
         let world_coord = WorldCoord::new(fog_tile.floor, fog_tile.coord);
 
         // Check Guild Intel compromised sector overlay (K >= 128)
-        if intel_res.intel.known_tiles.contains(&world_coord) {
+        let compromised = intel_res.intel.known_tiles.contains(&world_coord)
+            || simulation
+                .as_ref()
+                .is_some_and(|s| s.guild_intel().known_tiles.contains(&world_coord));
+        if compromised {
             *visibility = Visibility::Inherited;
             if let Some(ref mut atlas) = sprite.texture_atlas {
                 atlas.index = SpriteIndex::IntelCompromised.index();
@@ -490,6 +561,7 @@ pub fn update_cursor_system(
 #[allow(clippy::too_many_arguments)]
 pub fn tile_selection_input_system(
     mut touch_events: EventReader<TouchInput>,
+    mut tap_tracker: ResMut<TouchTapTracker>,
     mouse_button: Res<ButtonInput<MouseButton>>,
     window_query: Query<&Window, With<PrimaryWindow>>,
     camera_query: Query<(&Camera, &GlobalTransform), With<PixelCamera>>,
@@ -501,6 +573,7 @@ pub fn tile_selection_input_system(
 ) {
     let ctx = contexts.ctx_mut();
     if ctx.wants_pointer_input() {
+        touch_events.clear();
         return;
     }
 
@@ -513,11 +586,46 @@ pub fn tile_selection_input_system(
 
     let mut tap_pos = None;
 
-    // Check Touch Tap (Ended phase without major movement)
+    // Distinguish crisp single-finger tap (< 12px drift) from pan/pinch gestures
     for ev in touch_events.read() {
-        if ev.phase == TouchPhase::Ended {
-            tap_pos = Some(ev.position);
-            break;
+        match ev.phase {
+            TouchPhase::Started => {
+                tap_tracker.starts.retain(|(id, _)| *id != ev.id);
+                tap_tracker.moved_too_far.retain(|id| *id != ev.id);
+                tap_tracker.starts.push((ev.id, ev.position));
+                if tap_tracker.starts.len() >= 2 {
+                    tap_tracker.multi_touch = true;
+                }
+            }
+            TouchPhase::Moved => {
+                if let Some((_, start_pos)) = tap_tracker.starts.iter().find(|(id, _)| *id == ev.id)
+                {
+                    if (*start_pos - ev.position).length() >= 12.0
+                        && !tap_tracker.moved_too_far.contains(&ev.id)
+                    {
+                        tap_tracker.moved_too_far.push(ev.id);
+                    }
+                }
+            }
+            TouchPhase::Ended => {
+                let was_multi = tap_tracker.multi_touch;
+                let dragged = tap_tracker.moved_too_far.contains(&ev.id);
+                tap_tracker.starts.retain(|(id, _)| *id != ev.id);
+                tap_tracker.moved_too_far.retain(|id| *id != ev.id);
+                if !was_multi && !dragged && tap_pos.is_none() {
+                    tap_pos = Some(ev.position);
+                }
+                if tap_tracker.starts.is_empty() {
+                    tap_tracker.multi_touch = false;
+                }
+            }
+            TouchPhase::Canceled => {
+                tap_tracker.starts.retain(|(id, _)| *id != ev.id);
+                tap_tracker.moved_too_far.retain(|id| *id != ev.id);
+                if tap_tracker.starts.is_empty() {
+                    tap_tracker.multi_touch = false;
+                }
+            }
         }
     }
 
@@ -536,19 +644,32 @@ pub fn tile_selection_input_system(
         let grid_coord = world_to_grid(world_pos);
         selected.coord = Some(grid_coord);
 
-        // Check if a hero is at this tile
+        // Check if a living hero is at this tile
         let mut found_entity = None;
         for (hero_id, hero) in simulation.heroes() {
-            if hero.position.floor == active_floor.0 && hero.position.coord == grid_coord {
+            if hero.position.floor == active_floor.0
+                && hero.position.coord == grid_coord
+                && !matches!(hero.state, HeroState::Dead | HeroState::Escaped)
+            {
                 found_entity = Some(*hero_id);
                 break;
             }
         }
 
-        // If no hero, check corpses
+        // If no hero, check minions
         if found_entity.is_none() {
-            for (id, pos, _) in simulation.corpses().iter() {
-                if pos == grid_coord {
+            for (minion_id, minion) in simulation.minions() {
+                if minion.position.floor == active_floor.0 && minion.position.coord == grid_coord {
+                    found_entity = Some(*minion_id);
+                    break;
+                }
+            }
+        }
+
+        // If no creature, check corpses on the active floor
+        if found_entity.is_none() {
+            for (id, pos, corpse) in simulation.corpses().iter() {
+                if corpse.floor == active_floor.0 && pos == grid_coord {
                     found_entity = Some(id);
                     break;
                 }
@@ -569,32 +690,49 @@ pub fn tile_selection_input_system(
 // Systems: Dynamic Entity Sync (SPEC-REQ-FRONT-003)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Synchronizes heroes, monsters, and corpses from the deterministic Core into Bevy sprites.
+/// Synchronizes heroes, minions, corpses, traps, and the Dungeon Heart from the Core into Bevy sprites.
 ///
 /// Implements `SPEC-REQ-FRONT-003`.
+#[allow(clippy::type_complexity)]
 pub fn sync_entities_from_core_system(
     mut commands: Commands,
     simulation: Res<WorldSimulation>,
     active_floor: Res<ActiveFloor>,
     atlas_res: Option<Res<SpriteAtlasResource>>,
-    mut entity_query: Query<(Entity, &VisualEntityRef, &mut Transform, &mut Sprite)>,
+    mut entity_query: Query<
+        (Entity, &VisualEntityRef, &mut Transform, &mut Sprite),
+        (Without<VisualTrapEntity>, Without<VisualHeartEntity>),
+    >,
+    mut trap_query: Query<
+        (Entity, &VisualTrapEntity, &mut Transform, &mut Sprite),
+        (Without<VisualEntityRef>, Without<VisualHeartEntity>),
+    >,
+    mut heart_query: Query<
+        (Entity, &VisualHeartEntity, &mut Transform),
+        (Without<VisualEntityRef>, Without<VisualTrapEntity>),
+    >,
 ) {
     let Some(atlas) = atlas_res else {
         return;
     };
 
+    let panic_threshold = simulation.config().terror.blind_panic_threshold;
     let mut tracked_ids = std::collections::BTreeSet::new();
 
     // 1. Synchronize Living Heroes
     for (hero_id, hero) in simulation.heroes() {
-        if hero.position.floor != active_floor.0 {
+        if hero.position.floor != active_floor.0
+            || matches!(hero.state, HeroState::Dead | HeroState::Escaped)
+        {
             continue;
         }
         tracked_ids.insert(*hero_id);
 
         let target_pos = grid_to_world(hero.position.coord, Z_CREATURES);
-        let sprite_idx = if hero.terror_bps.0 >= 8000 {
+        let sprite_idx = if hero.terror_bps.0 >= panic_threshold {
             SpriteIndex::HeroPanicked.index()
+        } else if hero.is_fleeing {
+            SpriteIndex::HeroRetreating.index()
         } else {
             match hero.hero_class {
                 HeroClass::Warrior => SpriteIndex::HeroWarrior.index(),
@@ -633,8 +771,53 @@ pub fn sync_entities_from_core_system(
         }
     }
 
-    // 2. Synchronize Fallen Corpses
+    // 2. Synchronize Undead Minions
+    for (minion_id, minion) in simulation.minions() {
+        if minion.position.floor != active_floor.0 || minion.hp == 0 {
+            continue;
+        }
+        tracked_ids.insert(*minion_id);
+
+        let target_pos = grid_to_world(minion.position.coord, Z_CREATURES);
+        let sprite_idx = match minion.kind {
+            UndeadKind::SkeletonGuardian => SpriteIndex::MonsterSkeleton.index(),
+            UndeadKind::FleshWallZombie => SpriteIndex::MonsterZombie.index(),
+            UndeadKind::FallenSoulSpectre => SpriteIndex::MonsterSpectre.index(),
+        };
+
+        let mut found = false;
+        for (_, visual_ref, mut transform, mut sprite) in &mut entity_query {
+            if visual_ref.0 == *minion_id {
+                transform.translation = target_pos;
+                if let Some(ref mut texture_atlas) = sprite.texture_atlas {
+                    texture_atlas.index = sprite_idx;
+                }
+                found = true;
+                break;
+            }
+        }
+
+        if !found {
+            commands.spawn((
+                VisualEntityRef(*minion_id),
+                Sprite {
+                    image: atlas.texture.clone(),
+                    texture_atlas: Some(TextureAtlas {
+                        layout: atlas.layout.clone(),
+                        index: sprite_idx,
+                    }),
+                    ..Default::default()
+                },
+                Transform::from_translation(target_pos),
+            ));
+        }
+    }
+
+    // 3. Synchronize Fallen Corpses (filtered by active floor)
     for (corpse_id, pos, corpse) in simulation.corpses().iter() {
+        if corpse.floor != active_floor.0 {
+            continue;
+        }
         tracked_ids.insert(corpse_id);
 
         let target_pos = grid_to_world(pos, Z_CORPSES);
@@ -672,10 +855,89 @@ pub fn sync_entities_from_core_system(
         }
     }
 
-    // 3. Despawn destroyed or disappeared entities
+    // 4. Despawn destroyed or off-floor entities
     for (entity, visual_ref, _, _) in &entity_query {
         if !tracked_ids.contains(&visual_ref.0) {
             commands.entity(entity).despawn();
         }
+    }
+
+    // 5. Synchronize Armed Traps & Hazards on the active floor
+    let mut tracked_traps = std::collections::BTreeMap::new();
+    for (&wc, &trap_type) in simulation.traps() {
+        if wc.floor == active_floor.0 {
+            tracked_traps.insert(wc, trap_type);
+        }
+    }
+    for &wc in simulation.hazards() {
+        if wc.floor == active_floor.0 {
+            tracked_traps.entry(wc).or_insert(TrapType::Spikes);
+        }
+    }
+
+    let mut matched_traps = std::collections::BTreeSet::new();
+    for (entity, visual_trap, mut transform, mut sprite) in &mut trap_query {
+        if let Some(&trap_type) = tracked_traps.get(&visual_trap.0) {
+            matched_traps.insert(visual_trap.0);
+            transform.translation = grid_to_world(visual_trap.0.coord, Z_GROUND_DECORS);
+            let sprite_idx = match trap_type {
+                TrapType::Acid => SpriteIndex::AcidPit.index(),
+                TrapType::Portcullis => SpriteIndex::PortcullisClosed.index(),
+                _ => SpriteIndex::TrapSpikes.index(),
+            };
+            if let Some(ref mut texture_atlas) = sprite.texture_atlas {
+                texture_atlas.index = sprite_idx;
+            }
+        } else {
+            commands.entity(entity).despawn();
+        }
+    }
+    for (wc, trap_type) in tracked_traps {
+        if matched_traps.contains(&wc) {
+            continue;
+        }
+        let sprite_idx = match trap_type {
+            TrapType::Acid => SpriteIndex::AcidPit.index(),
+            TrapType::Portcullis => SpriteIndex::PortcullisClosed.index(),
+            _ => SpriteIndex::TrapSpikes.index(),
+        };
+        commands.spawn((
+            VisualTrapEntity(wc),
+            Sprite {
+                image: atlas.texture.clone(),
+                texture_atlas: Some(TextureAtlas {
+                    layout: atlas.layout.clone(),
+                    index: sprite_idx,
+                }),
+                ..Default::default()
+            },
+            Transform::from_translation(grid_to_world(wc.coord, Z_GROUND_DECORS)),
+        ));
+    }
+
+    // 6. Synchronize Dungeon Heart Sanctuary Sprite
+    let heart = simulation.heart();
+    let show_heart = !heart.is_destroyed() && heart.position.floor == active_floor.0;
+    let existing_heart = heart_query.iter_mut().next();
+    if show_heart {
+        let heart_world = grid_to_world(heart.position.coord, Z_CREATURES);
+        if let Some((_, _, mut transform)) = existing_heart {
+            transform.translation = heart_world;
+        } else {
+            commands.spawn((
+                VisualHeartEntity,
+                Sprite {
+                    image: atlas.texture.clone(),
+                    texture_atlas: Some(TextureAtlas {
+                        layout: atlas.layout.clone(),
+                        index: SpriteIndex::BossOverlord.index(),
+                    }),
+                    ..Default::default()
+                },
+                Transform::from_translation(heart_world),
+            ));
+        }
+    } else if let Some((entity, _, _)) = existing_heart {
+        commands.entity(entity).despawn();
     }
 }

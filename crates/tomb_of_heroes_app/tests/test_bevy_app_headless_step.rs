@@ -65,3 +65,25 @@ fn test_bevy_app_headless_step() {
         assert_eq!(sim.world().current_tick(), Tick(5));
     }
 }
+
+#[test]
+fn test_hud_pause_stops_simulation_tick() {
+    use tomb_of_heroes_app::ui::HudState;
+
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins);
+    app.add_plugins(SimulationPlugin);
+    app.insert_resource(HudState {
+        is_paused: true,
+        ..Default::default()
+    });
+    app.update();
+
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+        200,
+    )));
+    app.update();
+
+    let sim = app.world().resource::<WorldSimulation>();
+    assert_eq!(sim.world().current_tick(), Tick(0));
+}

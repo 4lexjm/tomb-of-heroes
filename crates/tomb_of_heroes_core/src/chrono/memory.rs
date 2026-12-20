@@ -135,6 +135,21 @@ pub struct ChronoHero {
     pub trauma_traits: Vec<TraumaTrait>,
     /// Flag indicating whether this hero is a guild expedition boss.
     pub is_boss: bool,
+    /// Remaining poison damage-over-time ticks (applied once per second / 20 ticks).
+    #[serde(default)]
+    pub poison_ticks_remaining: u32,
+    /// Damage inflicted per poison tick.
+    #[serde(default)]
+    pub poison_dmg_per_tick: u32,
+    /// Simulation tick timestamp when the next melee attack may occur.
+    #[serde(default)]
+    pub next_attack_tick: u64,
+    /// Consecutive ticks spent waiting due to tile conflict with another hero.
+    #[serde(default)]
+    pub wait_ticks: u32,
+    /// World coordinates explored by this hero (transferred to guild intel on escape).
+    #[serde(default)]
+    pub explored_tiles: BTreeSet<WorldCoord>,
 }
 
 impl ChronoHero {
@@ -175,6 +190,11 @@ impl ChronoHero {
             rank: 1,
             trauma_traits: Vec::new(),
             is_boss: false,
+            poison_ticks_remaining: 0,
+            poison_dmg_per_tick: 0,
+            next_attack_tick: 0,
+            wait_ticks: 0,
+            explored_tiles: BTreeSet::new(),
         }
     }
 
@@ -224,6 +244,14 @@ impl ChronoHero {
         self.has_preemptive_shield
     }
 
+    /// Transitions the hero coherently into fleeing state and clears the cached path.
+    pub fn enter_fleeing(&mut self) {
+        self.state = HeroState::Fleeing;
+        self.is_fleeing = true;
+        self.is_alerted = false;
+        self.path.clear();
+    }
+
     /// Returns the discrete tick interval duration required between movements.
     ///
     /// Implements `SPEC-REQ-SIM-002`.
@@ -234,10 +262,10 @@ impl ChronoHero {
             HeroClass::Warrior | HeroClass::Cleric => 10,
             HeroClass::Mage | HeroClass::Paladin => 12,
         };
-        if self.is_alerted || matches!(self.state, HeroState::Alerted) {
-            (base_ticks * 15 + 5) / 10
-        } else if self.is_fleeing || matches!(self.state, HeroState::Fleeing) {
+        if self.is_fleeing || matches!(self.state, HeroState::Fleeing) {
             ((base_ticks * 10 + 7) / 15).max(3)
+        } else if self.is_alerted || matches!(self.state, HeroState::Alerted) {
+            (base_ticks * 15 + 5) / 10
         } else {
             base_ticks
         }

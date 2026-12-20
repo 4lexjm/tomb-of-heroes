@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{CorpseConfig, GameConfig};
 use crate::id::LogicId;
 use crate::math::BasisPoints;
+use crate::topology::FloorId;
 
 /// Adventurer and hero archetypes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -59,15 +60,30 @@ pub struct Corpse {
     pub decay_ticks_remaining: u32,
     /// Indicates whether the corpse has been purified by holy rites.
     pub is_sanctified: bool,
+    /// Floor level on which the corpse lies.
+    #[serde(default)]
+    pub floor: FloorId,
 }
 
 impl Corpse {
-    /// Spawns a new intact corpse from a fallen hero according to [`GameConfig`].
+    /// Spawns a new intact corpse from a fallen hero on Floor 0 according to [`GameConfig`].
     #[must_use]
     pub fn new(
         corpse_id: LogicId,
         source_hero_id: LogicId,
         hero_class: HeroClass,
+        config: &GameConfig,
+    ) -> Self {
+        Self::new_on_floor(corpse_id, source_hero_id, hero_class, FloorId(0), config)
+    }
+
+    /// Spawns a new intact corpse from a fallen hero on a specific floor according to [`GameConfig`].
+    #[must_use]
+    pub fn new_on_floor(
+        corpse_id: LogicId,
+        source_hero_id: LogicId,
+        hero_class: HeroClass,
+        floor: FloorId,
         config: &GameConfig,
     ) -> Self {
         Self {
@@ -80,6 +96,7 @@ impl Corpse {
             base_terror_potency: config.corpse.default_terror_potency,
             decay_ticks_remaining: config.corpse.default_decay_ticks,
             is_sanctified: false,
+            floor,
         }
     }
 

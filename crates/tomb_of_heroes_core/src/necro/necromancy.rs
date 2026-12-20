@@ -9,6 +9,7 @@ use crate::id::LogicId;
 use crate::math::BasisPoints;
 use crate::necro::corpse::{Corpse, CorpseState, HeroClass};
 use crate::necro::error::NecroError;
+use crate::topology::{GridCoord, WorldCoord};
 
 /// Typology of reanimated undead minions.
 ///
@@ -38,6 +39,37 @@ pub struct UndeadMinion {
     pub hp: u32,
     /// Maximum hit points.
     pub max_hp: u32,
+    /// Current world position of the minion.
+    #[serde(default)]
+    pub position: WorldCoord,
+    /// Next simulation tick at which the minion may attack.
+    #[serde(default)]
+    pub next_attack_tick: u64,
+}
+
+impl UndeadMinion {
+    /// Creates a newly summoned guardian minion conforming to `SPEC-REQ-COMBAT-003`.
+    #[must_use]
+    pub const fn new_guardian(minion_id: LogicId, kind: UndeadKind, position: WorldCoord) -> Self {
+        let max_hp = match kind {
+            UndeadKind::SkeletonGuardian => 30,
+            UndeadKind::FleshWallZombie => 90,
+            UndeadKind::FallenSoulSpectre => 40,
+        };
+        Self {
+            minion_id,
+            kind,
+            source_hero_id: minion_id,
+            source_class: match kind {
+                UndeadKind::FallenSoulSpectre => HeroClass::Mage,
+                _ => HeroClass::Warrior,
+            },
+            hp: max_hp,
+            max_hp,
+            position,
+            next_attack_tick: 0,
+        }
+    }
 }
 
 /// Outcome of a Macabre Explosion ritual.
@@ -127,6 +159,8 @@ pub fn raise_undead_with_config(
         source_class: corpse.hero_class,
         hp: base_hp,
         max_hp: base_hp,
+        position: WorldCoord::new(corpse.floor, GridCoord::ZERO),
+        next_attack_tick: 0,
     })
 }
 

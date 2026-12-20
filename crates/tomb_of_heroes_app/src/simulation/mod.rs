@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use bevy::ecs::prelude::{Res, ResMut, Resource};
 use bevy::time::Time;
+use tomb_of_heroes_core::campaign::WavePhase;
+use tomb_of_heroes_core::chrono::{ActionJournal, SnapshotRingBuffer, StateSnapshot};
 use tomb_of_heroes_core::{DungeonMasterSeed, GameConfig, LogicWorld};
 
 /// Accumulates elapsed real-time and steps discrete fixed ticks.
@@ -155,16 +157,58 @@ impl Default for WorldSimulation {
     }
 }
 
+/// Bevy Resource holding the chronomancy event journal and rolling state snapshots.
+#[derive(Resource, Debug, Clone)]
+pub struct ChronoTimelineResource {
+    pub journal: ActionJournal,
+    pub snapshots: SnapshotRingBuffer,
+}
+
+impl ChronoTimelineResource {
+    /// Initializes a timeline seeded with an immediate snapshot of `world`.
+    #[must_use]
+    pub fn new_for_world(world: &LogicWorld) -> Self {
+        let mut snapshots = SnapshotRingBuffer::with_config(&world.config().chrono);
+        snapshots.push(StateSnapshot::capture(world));
+        Self {
+            journal: ActionJournal::new(),
+            snapshots,
+        }
+    }
+
+    /// Clears history and captures a fresh initial snapshot of `world`.
+    pub fn reset_for_world(&mut self, world: &LogicWorld) {
+        self.journal.clear();
+        self.snapshots = SnapshotRingBuffer::with_config(&world.config().chrono);
+        self.snapshots.push(StateSnapshot::capture(world));
+    }
+}
+
 /// Bevy system advancing `WorldSimulation` by consumed ticks from `FixedTickAccumulator`.
 pub fn advance_simulation_system(
     time: Res<Time>,
     mut accumulator: ResMut<FixedTickAccumulator>,
     mut simulation: ResMut<WorldSimulation>,
+    hud_state: Option<Res<crate::ui::HudState>>,
+    mut chrono: Option<ResMut<ChronoTimelineResource>>,
 ) {
+    if hud_state.as_ref().is_some_and(|h| h.is_paused)
+        || matches!(
+            simulation.campaign().phase,
+            WavePhase::Victory | WavePhase::Defeat
+        )
+    {
+        return;
+    }
+
     let delta = time.delta();
     let ticks = accumulator.step_accumulator(delta);
     for _ in 0..ticks {
         simulation.step();
+        if let Some(ref mut c) = chrono {
+            c.snapshots
+                .capture_if_due(simulation.world(), &simulation.config().chrono);
+        }
     }
 }
 

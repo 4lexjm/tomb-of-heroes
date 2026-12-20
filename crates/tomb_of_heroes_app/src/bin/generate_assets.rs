@@ -13,9 +13,7 @@ fn main() {
     println!("Successfully generated assets/textures/dungeon_sheet.png");
 
     let logo_primary = Path::new("assets/branding/logo.png");
-    let logo_fallback = Path::new(
-        "/home/runner/.gemini/antigravity-cli/brain/445ff1b9-530b-4516-8ac9-d4bec8d1b3cb/game_logo_macabre_1790010198229.jpg",
-    );
+    let logo_fallback = Path::new("assets/textures/game_logo.png");
     let logo_source = if logo_primary.exists() {
         Some(logo_primary)
     } else if logo_fallback.exists() {

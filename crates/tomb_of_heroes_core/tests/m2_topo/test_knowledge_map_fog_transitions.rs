@@ -32,4 +32,13 @@ fn test_knowledge_map_fog_transitions() {
     let fov_result_3 = knowledge.update_fov(GridCoord::new(0, 0), 5, &dungeon);
     assert!(fov_result_3.visible_tiles.contains(&target_tile));
     assert_eq!(knowledge.visibility(target_tile), TileVisibility::InSight);
+
+    // Verify explored_tiles was populated and merges cleanly into GuildIntelRegister
+    use tomb_of_heroes_core::{merge_intel_on_escape, GuildIntelRegister, Tick, WorldCoord};
+    assert!(knowledge.is_tile_explored(WorldCoord::new(FloorId(0), target_tile)));
+    let mut guild = GuildIntelRegister::new();
+    merge_intel_on_escape(&mut guild, &knowledge, Tick(100));
+    assert!(guild
+        .known_tiles
+        .contains(&WorldCoord::new(FloorId(0), target_tile)));
 }

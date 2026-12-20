@@ -16,13 +16,18 @@ pub mod version;
 pub mod viewport;
 
 pub use camera::{CameraSettings, PixelCamera, PixelCameraPlugin};
-pub use plugin::{SimulationPlugin, TombOfHeroesAppPlugin, ViewportPlugin};
+pub use plugin::{
+    initialize_new_campaign, SimulationPlugin, TombOfHeroesAppPlugin, ViewportPlugin,
+};
 pub use render::{
     grid_to_world, world_to_grid, ActiveFloor, DungeonTopologyResource, EntityRenderPlugin,
-    GuildIntelResource, HeroKnowledgeResource, SelectedTile, TilemapRenderPlugin, VisualEntityRef,
-    Z_CORPSES, Z_CREATURES, Z_CURSOR, Z_FLOOR, Z_FOG, Z_GROUND_DECORS, Z_OVERLAYS, Z_WALLS,
+    GuildIntelResource, HeroKnowledgeResource, SelectedTile, TilemapDirty, TilemapRenderPlugin,
+    TouchTapTracker, VisualEntityRef, VisualHeartEntity, VisualTrapEntity, Z_CORPSES, Z_CREATURES,
+    Z_CURSOR, Z_FLOOR, Z_FOG, Z_GROUND_DECORS, Z_OVERLAYS, Z_WALLS,
 };
-pub use simulation::{advance_simulation_system, FixedTickAccumulator, WorldSimulation};
+pub use simulation::{
+    advance_simulation_system, ChronoTimelineResource, FixedTickAccumulator, WorldSimulation,
+};
 pub use ui::{touch_btn, HudPlugin, HudState, PlacementTool, MIN_TOUCH_TARGET_SIZE};
 pub use version::{BUILD_NUMBER, FULL_VERSION, VERSION};
 pub use viewport::{

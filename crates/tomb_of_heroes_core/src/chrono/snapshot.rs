@@ -165,4 +165,9 @@ impl SnapshotRingBuffer {
     pub fn clear(&mut self) {
         self.snapshots.clear();
     }
+
+    /// Discards all snapshots captured strictly after `tick`.
+    pub fn truncate_after(&mut self, tick: Tick) {
+        self.snapshots.retain(|s| s.tick <= tick);
+    }
 }

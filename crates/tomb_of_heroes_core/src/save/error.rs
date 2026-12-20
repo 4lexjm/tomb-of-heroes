@@ -23,6 +23,8 @@ pub enum SaveError {
     IntegrityViolation,
     /// Base64 armor parsing or encoding error.
     Base64Error(String),
+    /// Save format version is not supported by this engine build.
+    UnsupportedVersion(u16),
 }
 
 impl fmt::Display for SaveError {
@@ -36,6 +38,7 @@ impl fmt::Display for SaveError {
             Self::DeserializationFailed(msg) => write!(f, "state deserialization failed: {msg}"),
             Self::IntegrityViolation => write!(f, "state hash integrity verification failed"),
             Self::Base64Error(msg) => write!(f, "base64 armor error: {msg}"),
+            Self::UnsupportedVersion(ver) => write!(f, "unsupported save format version: {ver}"),
         }
     }
 }

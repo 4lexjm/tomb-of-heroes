@@ -204,8 +204,8 @@ impl GuildRoster {
     /// 2. If below capacity, registers directly.
     /// 3. If at capacity, evicts the veteran with lowest survival ratio and oldest run.
     pub fn register(&mut self, profile: VeteranProfile, config: &IntelConfig) -> RosterOutcome {
-        // Rule 1: Honorable retirement at Rank 5
-        if profile.rank >= config.honorable_retirement_rank {
+        // Rule 1: Honorable retirement at Rank 5 (or zero capacity guard)
+        if profile.rank >= config.honorable_retirement_rank || self.max_capacity == 0 {
             return RosterOutcome::HonorablyRetired;
         }
 
@@ -217,37 +217,41 @@ impl GuildRoster {
 
         // Rule 3: Overflow eviction
         // Find index of worst candidate (lowest survival ratio, then oldest incursion tick, then lowest ID)
-        let mut evict_idx = 0;
-        let mut lowest_ratio = self.profiles[0].survival_ratio_bps();
-        let mut oldest_tick = self.profiles[0].last_incursion_tick;
-        let mut lowest_id = self.profiles[0].veteran_id;
+        let mut worst: Option<(usize, BasisPoints, Tick, LogicId)> = None;
 
-        for (idx, candidate) in self.profiles.iter().enumerate().skip(1) {
+        for (idx, candidate) in self.profiles.iter().enumerate() {
             let candidate_ratio = candidate.survival_ratio_bps();
             let candidate_tick = candidate.last_incursion_tick;
             let candidate_id = candidate.veteran_id;
 
-            let is_worse = if candidate_ratio < lowest_ratio {
-                true
-            } else if candidate_ratio == lowest_ratio {
-                if candidate_tick < oldest_tick {
-                    true
-                } else if candidate_tick == oldest_tick {
-                    candidate_id < lowest_id
-                } else {
-                    false
+            let is_worse = match worst {
+                None => true,
+                Some((_, lowest_ratio, oldest_tick, lowest_id)) => {
+                    if candidate_ratio < lowest_ratio {
+                        true
+                    } else if candidate_ratio == lowest_ratio {
+                        if candidate_tick < oldest_tick {
+                            true
+                        } else if candidate_tick == oldest_tick {
+                            candidate_id < lowest_id
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
                 }
-            } else {
-                false
             };
 
             if is_worse {
-                evict_idx = idx;
-                lowest_ratio = candidate_ratio;
-                oldest_tick = candidate_tick;
-                lowest_id = candidate_id;
+                worst = Some((idx, candidate_ratio, candidate_tick, candidate_id));
             }
         }
+
+        let Some((evict_idx, _, _, _)) = worst else {
+            self.profiles.push(profile);
+            return RosterOutcome::Registered;
+        };
 
         let evicted_veteran = self.profiles.remove(evict_idx);
         self.profiles.push(profile);

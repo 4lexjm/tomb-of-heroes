@@ -263,7 +263,13 @@ pub fn execute_death_sequence(
 ) -> Result<DeathSequenceOutcome, CombatError> {
     let hero = heroes.remove(&hero_id).ok_or(CombatError::HeroNotFound)?;
     let coord = hero.position.coord;
-    let corpse = Corpse::new(corpse_id, hero_id, hero.hero_class, config);
+    let corpse = Corpse::new_on_floor(
+        corpse_id,
+        hero_id,
+        hero.hero_class,
+        hero.position.floor,
+        config,
+    );
 
     let settled_coord = corpses
         .place_corpse(corpse, coord, &config.corpse)
@@ -275,7 +281,7 @@ pub fn execute_death_sequence(
         if let Some(ally) = heroes.get_mut(ally_id) {
             ally.apply_paradox_anxiety(DEATH_SHOCK);
             if hero.is_leader {
-                ally.is_fleeing = true;
+                ally.enter_fleeing();
             }
         }
     }

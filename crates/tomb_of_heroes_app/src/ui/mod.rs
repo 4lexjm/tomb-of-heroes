@@ -3,23 +3,32 @@
 //! Complies with `SPEC-REQ-FRONT-005` (Touch Target Size >= 44x44 pt).
 
 use bevy::app::{App, Plugin, Update};
-use bevy::ecs::system::{Res, ResMut, Resource};
+use bevy::ecs::query::With;
+use bevy::ecs::system::{Query, Res, ResMut, Resource};
+use bevy::transform::components::Transform;
 use bevy_egui::egui::{self, Color32, ProgressBar, RichText, Vec2};
 use bevy_egui::EguiContexts;
 
 use tomb_of_heroes_core::campaign::WavePhase;
-use tomb_of_heroes_core::chrono::memory::ChronoHero;
+use tomb_of_heroes_core::chrono::memory::HeroState;
+use tomb_of_heroes_core::chrono::{compute_rewind_cost, execute_rewind, CoreCommand, TimedCommand};
+use tomb_of_heroes_core::combat::TrapType;
 use tomb_of_heroes_core::math::BasisPoints;
-use tomb_of_heroes_core::necro::{CorpseState, HeroClass};
+use tomb_of_heroes_core::necro::{CorpseState, UndeadKind};
 use tomb_of_heroes_core::rng::DungeonMasterSeed;
 use tomb_of_heroes_core::save::{
     export_to_base64_string, import_from_base64_string, pack_world, unpack_world,
     DEFAULT_CAMPAIGN_ID, DEFAULT_COMPRESSION_LEVEL,
 };
+use tomb_of_heroes_core::time::Tick;
 use tomb_of_heroes_core::topology::{FloorId, TileOpacity, WorldCoord};
 
-use crate::render::{ActiveFloor, DungeonTopologyResource, SelectedTile};
-use crate::simulation::WorldSimulation;
+use crate::camera::PixelCamera;
+use crate::plugin::initialize_new_campaign;
+use crate::render::{
+    grid_to_world, ActiveFloor, DungeonTopologyResource, SelectedTile, TilemapDirty,
+};
+use crate::simulation::{ChronoTimelineResource, WorldSimulation};
 
 /// Minimum physical touch target dimension (Apple HIG & Material Design standard).
 pub const MIN_TOUCH_TARGET_SIZE: Vec2 = Vec2::new(44.0, 44.0);
@@ -140,6 +149,16 @@ pub fn hud_status_bar_system(
     hud_state.wave_phase = simulation.campaign().phase;
     hud_state.heart_hp = simulation.heart().current_hp;
     hud_state.heart_max_hp = simulation.heart().max_hp;
+    let intel_known = simulation.guild_intel().known_tiles.len();
+    hud_state.alert_level = if hud_state.infamy >= 750 || hud_state.wave >= 5 || intel_known >= 60 {
+        3
+    } else if hud_state.infamy >= 400 || hud_state.wave >= 3 || intel_known >= 30 {
+        2
+    } else if hud_state.infamy >= 100 || hud_state.wave >= 2 || intel_known >= 10 {
+        1
+    } else {
+        0
+    };
 
     egui::TopBottomPanel::top("status_bar")
         .frame(
@@ -272,6 +291,14 @@ pub fn hud_status_bar_system(
                         .desired_width(75.0),
                 );
 
+                // Infamy counter
+                ui.label(
+                    RichText::new(format!("🔥 {}", hud_state.infamy))
+                        .color(Color32::from_rgb(0xFF, 0xAA, 0x33))
+                        .strong()
+                        .size(11.0),
+                );
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let tick = simulation.current_tick().0;
                     ui.label(RichText::new(format!("T:{tick}")).monospace().size(11.0));
@@ -309,6 +336,7 @@ pub fn hud_action_bar_system(
     mut hud_state: ResMut<HudState>,
     mut simulation: ResMut<WorldSimulation>,
     _active_floor: Res<ActiveFloor>,
+    mut selected: ResMut<SelectedTile>,
     tool_icons: Option<Res<crate::render::ToolIconsResource>>,
 ) {
     let tool_tex = tool_icons.as_ref().map(|icons| {
@@ -342,7 +370,7 @@ pub fn hud_action_bar_system(
                 PlacementTool::Spikes => (
                     "Piège à Piques",
                     "15 💧",
-                    "Inflige 25 dégâts physiques aux intrus.",
+                    "Inflige 35 dégâts physiques (x2 si fuyard).",
                 ),
                 PlacementTool::Acid => (
                     "Fosse d'Acide",
@@ -356,7 +384,7 @@ pub fn hud_action_bar_system(
                 ),
                 PlacementTool::Zombie => (
                     "Zombie Pestilentiel",
-                    "35 💧",
+                    "30 💧",
                     "Colosse résistant qui diffuse l'effroi.",
                 ),
                 PlacementTool::None => (
@@ -431,7 +459,7 @@ pub fn hud_action_bar_system(
                                         ),
                                         (
                                             PlacementTool::Zombie,
-                                            "35💧",
+                                            "30💧",
                                             tool_tex.as_ref().map(|t| t.4),
                                         ),
                                     ];
@@ -475,6 +503,9 @@ pub fn hud_action_bar_system(
                                         if btn_response.clicked() {
                                             hud_state.selected_tool =
                                                 if is_active { PlacementTool::None } else { tool };
+                                            // Reset previous selection so clicking a tool never places immediately on an old tile
+                                            selected.coord = None;
+                                            selected.entity_id = None;
                                         }
                                     }
                                 });
@@ -541,6 +572,9 @@ pub fn hud_chronomancy_window_system(
     mut contexts: EguiContexts,
     mut hud_state: ResMut<HudState>,
     mut simulation: ResMut<WorldSimulation>,
+    mut chrono: Option<ResMut<ChronoTimelineResource>>,
+    mut topology: ResMut<DungeonTopologyResource>,
+    mut tilemap_dirty: ResMut<TilemapDirty>,
 ) {
     if !hud_state.show_chrono_window {
         return;
@@ -548,6 +582,13 @@ pub fn hud_chronomancy_window_system(
 
     let ctx = contexts.ctx_mut();
     let mut is_open = hud_state.show_chrono_window;
+    let current_tick = simulation.current_tick();
+    let oldest_tick = chrono
+        .as_ref()
+        .and_then(|c| c.snapshots.oldest_tick())
+        .unwrap_or(current_tick);
+    let max_rewind = current_tick.0.saturating_sub(oldest_tick.0);
+    let paradox_bps = simulation.config().chrono.paradox_terror_bps.0;
 
     egui::Window::new("⏳ Chronomancie — Rembobinage Temporel")
         .open(&mut is_open)
@@ -555,40 +596,78 @@ pub fn hud_chronomancy_window_system(
         .show(ctx, |ui| {
             ui.label("Restaure l'état du donjon à un instant antérieur T - n.");
 
+            if max_rewind == 0 {
+                ui.label("Aucun snapshot antérieur disponible.");
+                return;
+            }
+
+            let clamped_ticks = hud_state.rewind_ticks.clamp(1, max_rewind);
+            hud_state.rewind_ticks = clamped_ticks;
             ui.horizontal(|ui| {
                 ui.label("Ticks à remonter:");
-                ui.add(egui::Slider::new(&mut hud_state.rewind_ticks, 5..=100));
+                ui.add(egui::Slider::new(
+                    &mut hud_state.rewind_ticks,
+                    1..=max_rewind,
+                ));
             });
 
-            let n = hud_state.rewind_ticks;
-            let mana_cost = ((n * 3) / 10).max(1) as u32;
-            let paradox_risk = (n * 15).min(10_000) as u32;
+            let target_tick = Tick(
+                current_tick
+                    .0
+                    .saturating_sub(hud_state.rewind_ticks)
+                    .max(oldest_tick.0),
+            );
+            let mana_cost =
+                compute_rewind_cost(current_tick, target_tick, &simulation.config().chrono)
+                    .unwrap_or(0);
+            let current_mana = simulation.mana();
 
             ui.separator();
-            ui.label(format!("Coût en Mana: {mana_cost}"));
-            ui.label(format!("Anxiété Paradoxale (Risque): {paradox_risk} BPS"));
+            ui.label(format!("Cible: Tick {}", target_tick.0));
+            ui.label(format!(
+                "Coût en Mana: {mana_cost} (disponible: {current_mana})"
+            ));
+            ui.label(format!("Anxiété Paradoxale (Alliés): +{paradox_bps} BPS"));
 
             ui.separator();
 
+            let can_rewind = current_mana >= mana_cost && target_tick < current_tick;
             if ui
-                .add(touch_btn(
-                    RichText::new("Confirmer le Rembobinage")
-                        .color(Color32::LIGHT_BLUE)
-                        .strong(),
-                ))
+                .add_enabled(
+                    can_rewind,
+                    touch_btn(
+                        RichText::new("Confirmer le Rembobinage")
+                            .color(Color32::LIGHT_BLUE)
+                            .strong(),
+                    ),
+                )
                 .clicked()
-                && hud_state.mana >= mana_cost
             {
-                hud_state.mana = hud_state.mana.saturating_sub(mana_cost);
-
-                // Inflict paradox anxiety onto chrono-aware heroes
-                for hero in simulation.heroes_mut().values_mut() {
-                    if hero.has_chrono_awareness {
-                        hero.apply_paradox_anxiety(BasisPoints(paradox_risk));
+                if let Some(ref mut c) = chrono {
+                    let mut avail_mana = simulation.mana();
+                    let ChronoTimelineResource { journal, snapshots } = &mut **c;
+                    if execute_rewind(
+                        simulation.world_mut(),
+                        journal,
+                        snapshots,
+                        target_tick,
+                        &mut avail_mana,
+                    )
+                    .is_ok()
+                    {
+                        snapshots.truncate_after(target_tick);
+                        simulation.world_mut().set_mana(avail_mana);
+                        simulation
+                            .world_mut()
+                            .campaign_mut()
+                            .stats
+                            .record_rewind(paradox_bps);
+                        topology.dungeon = simulation.dungeon().clone();
+                        hud_state.mana = simulation.mana();
+                        tilemap_dirty.0 = true;
+                        hud_state.show_chrono_window = false;
                     }
                 }
-
-                hud_state.show_chrono_window = false;
             }
         });
 
@@ -599,10 +678,15 @@ pub fn hud_chronomancy_window_system(
 // Systems: Save Manager Modal
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub fn hud_save_modal_system(
     mut contexts: EguiContexts,
     mut hud_state: ResMut<HudState>,
     mut simulation: ResMut<WorldSimulation>,
+    mut topology: ResMut<DungeonTopologyResource>,
+    mut chrono: Option<ResMut<ChronoTimelineResource>>,
+    mut tilemap_dirty: ResMut<TilemapDirty>,
+    mut selected: ResMut<SelectedTile>,
 ) {
     if !hud_state.show_save_modal {
         return;
@@ -658,6 +742,14 @@ pub fn hud_save_modal_system(
                     Ok(envelope) => match unpack_world(&envelope) {
                         Ok(world) => {
                             *simulation.world_mut() = world;
+                            topology.dungeon = simulation.dungeon().clone();
+                            if let Some(ref mut c) = chrono {
+                                c.reset_for_world(simulation.world());
+                            }
+                            tilemap_dirty.0 = true;
+                            selected.coord = None;
+                            selected.entity_id = None;
+                            hud_state.mana = simulation.mana();
                             hud_state.save_feedback =
                                 Some("Sauvegarde restaurée avec succès !".to_string());
                         }
@@ -689,7 +781,6 @@ pub fn hud_inspector_panel_system(
     mut hud_state: ResMut<HudState>,
     mut simulation: ResMut<WorldSimulation>,
     selected: Res<SelectedTile>,
-    topology: Res<DungeonTopologyResource>,
     active_floor: Res<ActiveFloor>,
 ) {
     if !hud_state.show_inspector {
@@ -701,6 +792,7 @@ pub fn hud_inspector_panel_system(
 
     let ctx = contexts.ctx_mut();
     let mut is_open = hud_state.show_inspector;
+    let world_coord = WorldCoord::new(active_floor.0, coord);
 
     egui::Window::new("🔍 Inspecteur Tactique")
         .open(&mut is_open)
@@ -711,8 +803,8 @@ pub fn hud_inspector_panel_system(
         .show(ctx, |ui| {
             ui.label(RichText::new(format!("Case: ({}, {})", coord.x, coord.y)).strong());
 
-            let is_passable = topology
-                .dungeon
+            let is_passable = simulation
+                .dungeon()
                 .floor(active_floor.0)
                 .is_some_and(|f| f.is_passable(coord));
             let terrain = if is_passable {
@@ -722,65 +814,114 @@ pub fn hud_inspector_panel_system(
             };
             ui.label(format!("Terrain: {terrain}"));
 
-            ui.separator();
-
-            // Check if hero present
-            let mut hero_found = false;
-            for (&hero_id, hero) in simulation.heroes() {
-                if hero.position.floor == active_floor.0 && hero.position.coord == coord {
-                    hero_found = true;
-                    ui.label(
-                        RichText::new(format!("Aventurier: {:?}", hero.hero_class))
-                            .color(Color32::LIGHT_BLUE)
-                            .strong(),
-                    );
-                    ui.label(format!("Terreur: {}/10000 BPS", hero.terror_bps.0));
-                    ui.label(format!("Conscience Chrono: {}", hero.has_chrono_awareness));
-
-                    if ui.add(touch_btn("Infliger Terreur +1000 BPS")).clicked() {
-                        if let Some(h) = simulation.hero_mut(hero_id) {
-                            h.apply_paradox_anxiety(BasisPoints(1000));
-                        }
-                    }
-                    break;
-                }
+            // Check if trap is armed on this tile
+            if let Some(&trap_type) = simulation.traps().get(&world_coord) {
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("Piège: {trap_type:?}"))
+                        .color(Color32::from_rgb(0xFF, 0xAA, 0x33))
+                        .strong(),
+                );
+                ui.label(format!("Dégâts de base: {}", trap_type.base_damage()));
             }
 
-            // Check if corpse present
-            if !hero_found {
-                let corpse_entry = simulation
-                    .corpses()
-                    .iter()
-                    .find(|(_, pos, _)| *pos == coord)
-                    .map(|(id, _, c)| {
-                        (
-                            id,
-                            c.hero_class,
-                            c.state,
-                            c.structural_hp,
-                            c.soul_essence_value,
-                        )
-                    });
+            ui.separator();
 
-                if let Some((id, hero_class, state, structural_hp, soul_essence)) = corpse_entry {
-                    ui.label(
-                        RichText::new(format!("Dépouille: {hero_class:?}"))
-                            .color(Color32::LIGHT_RED)
-                            .strong(),
-                    );
-                    ui.label(format!("État: {state:?}"));
-                    ui.label(format!("PV Structurels: {structural_hp}"));
-                    ui.label(format!("Essence d'âme: {soul_essence}"));
+            // Check if living hero present
+            let hero_entry = simulation
+                .heroes()
+                .iter()
+                .find(|(_, h)| {
+                    h.position == world_coord
+                        && !matches!(h.state, HeroState::Dead | HeroState::Escaped)
+                })
+                .map(|(&id, h)| {
+                    (
+                        id,
+                        h.hero_class,
+                        h.current_hp,
+                        h.max_hp,
+                        h.state,
+                        h.terror_bps.0,
+                        h.has_chrono_awareness,
+                    )
+                });
 
-                    if state != CorpseState::Destroyed
-                        && ui.add(touch_btn("Relever Squelette (20 Mana)")).clicked()
-                        && hud_state.mana >= 20
-                    {
-                        hud_state.mana = hud_state.mana.saturating_sub(20);
-                        if let Some(c) = simulation.corpses_mut().get_corpse_mut(id) {
-                            c.state = CorpseState::Destroyed;
-                        }
+            if let Some((hero_id, hero_class, hp, max_hp, state, terror_bps, chrono_aware)) =
+                hero_entry
+            {
+                ui.label(
+                    RichText::new(format!("Aventurier: {hero_class:?}"))
+                        .color(Color32::LIGHT_BLUE)
+                        .strong(),
+                );
+                ui.label(format!("PV: {hp}/{max_hp} | État: {state:?}"));
+                ui.label(format!("Terreur: {terror_bps}/10000 BPS"));
+                ui.label(format!("Conscience Chrono: {chrono_aware}"));
+
+                if ui.add(touch_btn("Infliger Terreur +1000 BPS")).clicked() {
+                    if let Some(h) = simulation.hero_mut(hero_id) {
+                        h.apply_paradox_anxiety(BasisPoints(1000));
                     }
+                }
+                return;
+            }
+
+            // Check if minion present
+            if let Some(minion) = simulation
+                .minions()
+                .values()
+                .find(|m| m.hp > 0 && m.position == world_coord)
+            {
+                ui.label(
+                    RichText::new(format!("Serviteur: {:?}", minion.kind))
+                        .color(Color32::from_rgb(0x5A, 0xC5, 0x4F))
+                        .strong(),
+                );
+                ui.label(format!("PV: {}/{}", minion.hp, minion.max_hp));
+                return;
+            }
+
+            // Check if corpse present on active floor
+            let corpse_entry = simulation
+                .corpses()
+                .iter()
+                .find(|(_, pos, c)| c.floor == active_floor.0 && *pos == coord)
+                .map(|(id, _, c)| {
+                    (
+                        id,
+                        c.hero_class,
+                        c.state,
+                        c.structural_hp,
+                        c.soul_essence_value,
+                        c.is_sanctified,
+                    )
+                });
+
+            if let Some((id, hero_class, state, structural_hp, soul_essence, is_sanctified)) =
+                corpse_entry
+            {
+                ui.label(
+                    RichText::new(format!("Dépouille: {hero_class:?}"))
+                        .color(Color32::LIGHT_RED)
+                        .strong(),
+                );
+                ui.label(format!("État: {state:?}"));
+                ui.label(format!("PV Structurels: {structural_hp}"));
+                ui.label(format!("Essence d'âme: {soul_essence}"));
+
+                let skel_cost = simulation.config().necro.skeleton_mana_cost;
+                if state != CorpseState::Destroyed
+                    && !is_sanctified
+                    && ui
+                        .add(touch_btn(format!("Relever Squelette ({skel_cost} Mana)")))
+                        .clicked()
+                    && simulation
+                        .world_mut()
+                        .raise_corpse_minion(id, UndeadKind::SkeletonGuardian)
+                        .is_ok()
+                {
+                    hud_state.mana = simulation.mana();
                 }
             }
         });
@@ -792,12 +933,15 @@ pub fn hud_inspector_panel_system(
 // Systems: Placement Tool Execution
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub fn hud_placement_execution_system(
     mut hud_state: ResMut<HudState>,
     mut simulation: ResMut<WorldSimulation>,
     mut topology: ResMut<DungeonTopologyResource>,
     active_floor: Res<ActiveFloor>,
-    selected: Res<SelectedTile>,
+    mut selected: ResMut<SelectedTile>,
+    mut tilemap_dirty: ResMut<TilemapDirty>,
+    mut chrono: Option<ResMut<ChronoTimelineResource>>,
 ) {
     if hud_state.selected_tool == PlacementTool::None {
         return;
@@ -805,81 +949,103 @@ pub fn hud_placement_execution_system(
     let Some(coord) = selected.coord else {
         return;
     };
+    let world_coord = WorldCoord::new(active_floor.0, coord);
+    let is_passable = simulation
+        .dungeon()
+        .floor(active_floor.0)
+        .is_some_and(|f| f.is_passable(coord));
 
     // Execute placement when a tool is active and a tile is selected
     match hud_state.selected_tool {
         PlacementTool::Wall => {
-            if let Some(floor) = topology.dungeon.floor_mut(active_floor.0) {
-                let current = floor.is_passable(coord);
-                let _ = floor.set_passable(coord, !current);
-                let _ = floor.set_opacity(
-                    coord,
-                    if current {
-                        TileOpacity::Opaque
-                    } else {
+            let is_protected = world_coord == simulation.spawn_point()
+                || world_coord == simulation.heart().position
+                || !simulation.dungeon().links_at(world_coord).is_empty();
+            if !is_protected {
+                let can_apply = if is_passable {
+                    simulation.world_mut().try_spend_mana(10)
+                } else {
+                    true
+                };
+                if can_apply {
+                    let new_passable = !is_passable;
+                    let new_opacity = if new_passable {
                         TileOpacity::Transparent
-                    },
-                );
+                    } else {
+                        TileOpacity::Opaque
+                    };
+                    if let Some(floor) = simulation
+                        .world_mut()
+                        .dungeon_mut()
+                        .floor_mut(active_floor.0)
+                    {
+                        let _ = floor.set_passable(coord, new_passable);
+                        let _ = floor.set_opacity(coord, new_opacity);
+                    }
+                    if let Some(floor) = topology.dungeon.floor_mut(active_floor.0) {
+                        let _ = floor.set_passable(coord, new_passable);
+                        let _ = floor.set_opacity(coord, new_opacity);
+                    }
+                    tilemap_dirty.0 = true;
+                }
             }
-            if let Some(floor) = simulation
-                .world_mut()
-                .dungeon_mut()
-                .floor_mut(active_floor.0)
+            hud_state.mana = simulation.mana();
+            hud_state.selected_tool = PlacementTool::None;
+            selected.coord = None;
+            selected.entity_id = None;
+        }
+        PlacementTool::Spikes | PlacementTool::Acid => {
+            let trap_type = if hud_state.selected_tool == PlacementTool::Spikes {
+                TrapType::Spikes
+            } else {
+                TrapType::Acid
+            };
+            let cost = trap_type.mana_cost();
+            if is_passable
+                && !simulation.traps().contains_key(&world_coord)
+                && simulation.world_mut().try_spend_mana(cost)
             {
-                let current = floor.is_passable(coord);
-                let _ = floor.set_passable(coord, !current);
-                let _ = floor.set_opacity(
-                    coord,
-                    if current {
-                        TileOpacity::Opaque
-                    } else {
-                        TileOpacity::Transparent
-                    },
-                );
+                let cmd_id_res = simulation.allocate_id();
+                simulation.world_mut().arm_trap(world_coord, trap_type);
+                if let (Some(ref mut c), Ok(cmd_id)) = (chrono.as_mut(), cmd_id_res) {
+                    let _ = c.journal.record_command(TimedCommand {
+                        tick: simulation.current_tick(),
+                        command_id: cmd_id,
+                        payload: CoreCommand::ArmTrap {
+                            floor: active_floor.0 .0,
+                            x: coord.x,
+                            y: coord.y,
+                            trap_type,
+                        },
+                    });
+                }
             }
+            hud_state.mana = simulation.mana();
             hud_state.selected_tool = PlacementTool::None;
-        }
-        PlacementTool::Spikes => {
-            if hud_state.mana >= 15 {
-                hud_state.mana = hud_state.mana.saturating_sub(15);
-                simulation.record_hazard(WorldCoord::new(active_floor.0, coord));
-            }
-            hud_state.selected_tool = PlacementTool::None;
-        }
-        PlacementTool::Acid => {
-            if hud_state.mana >= 25 {
-                hud_state.mana = hud_state.mana.saturating_sub(25);
-                simulation.record_hazard(WorldCoord::new(active_floor.0, coord));
-            }
-            hud_state.selected_tool = PlacementTool::None;
+            selected.coord = None;
+            selected.entity_id = None;
         }
         PlacementTool::Skeleton => {
-            if hud_state.mana >= 20 {
-                hud_state.mana = hud_state.mana.saturating_sub(20);
-                if let Ok(id) = simulation.allocate_id() {
-                    let minion = ChronoHero::new_ordinary(
-                        id,
-                        HeroClass::Warrior,
-                        WorldCoord::new(active_floor.0, coord),
-                    );
-                    simulation.register_hero(minion);
-                }
+            if is_passable && simulation.world_mut().try_spend_mana(20) {
+                let _ = simulation
+                    .world_mut()
+                    .spawn_minion(UndeadKind::SkeletonGuardian, world_coord);
             }
+            hud_state.mana = simulation.mana();
             hud_state.selected_tool = PlacementTool::None;
+            selected.coord = None;
+            selected.entity_id = None;
         }
         PlacementTool::Zombie => {
-            if hud_state.mana >= 30 {
-                hud_state.mana = hud_state.mana.saturating_sub(30);
-                if let Ok(id) = simulation.allocate_id() {
-                    let minion = ChronoHero::new_ordinary(
-                        id,
-                        HeroClass::Paladin,
-                        WorldCoord::new(active_floor.0, coord),
-                    );
-                    simulation.register_hero(minion);
-                }
+            if is_passable && simulation.world_mut().try_spend_mana(30) {
+                let _ = simulation
+                    .world_mut()
+                    .spawn_minion(UndeadKind::FleshWallZombie, world_coord);
             }
+            hud_state.mana = simulation.mana();
             hud_state.selected_tool = PlacementTool::None;
+            selected.coord = None;
+            selected.entity_id = None;
         }
         PlacementTool::None => {}
     }
@@ -958,10 +1124,17 @@ pub fn hud_about_modal_system(
 // Systems: End Game Modal (Victory / Defeat)
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub fn hud_end_game_modal_system(
     mut contexts: EguiContexts,
     mut hud_state: ResMut<HudState>,
     mut simulation: ResMut<WorldSimulation>,
+    mut topology: ResMut<DungeonTopologyResource>,
+    mut active_floor: ResMut<ActiveFloor>,
+    mut selected: ResMut<SelectedTile>,
+    mut tilemap_dirty: ResMut<TilemapDirty>,
+    mut chrono: Option<ResMut<ChronoTimelineResource>>,
+    mut camera_query: Query<&mut Transform, With<PixelCamera>>,
     logo_res: Option<Res<crate::render::GameLogoResource>>,
 ) {
     let phase = simulation.campaign().phase;
@@ -1067,10 +1240,26 @@ pub fn hud_end_game_modal_system(
                     ))
                     .clicked()
                 {
-                    let new_seed = simulation.current_tick().0.saturating_add(777);
+                    let new_seed =
+                        DungeonMasterSeed(simulation.current_tick().0.saturating_add(777));
                     let cfg = simulation.config().clone();
-                    *simulation =
-                        WorldSimulation::from_config_and_seed(cfg, DungeonMasterSeed(new_seed));
+                    let mut new_sim = WorldSimulation::from_config_and_seed(cfg, new_seed);
+                    initialize_new_campaign(&mut new_sim, new_seed);
+                    *simulation = new_sim;
+                    topology.dungeon = simulation.dungeon().clone();
+                    if let Some(ref mut c) = chrono {
+                        c.reset_for_world(simulation.world());
+                    }
+                    active_floor.0 = FloorId(0);
+                    selected.coord = None;
+                    selected.entity_id = None;
+                    tilemap_dirty.0 = true;
+                    hud_state.is_paused = false;
+                    hud_state.mana = simulation.mana();
+                    if let Ok(mut cam_transform) = camera_query.get_single_mut() {
+                        cam_transform.translation =
+                            grid_to_world(simulation.spawn_point().coord, 999.0);
+                    }
                 }
 
                 // Tactile Button: Export Save Base64 (>= 44x44 pt)

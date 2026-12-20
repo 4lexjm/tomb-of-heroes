@@ -178,3 +178,97 @@ fn test_wave_cycle_preparation_incursion_debriefing_victory() {
     world.campaign_mut().advance_to_next_wave();
     assert_eq!(world.campaign().phase, WavePhase::Victory);
 }
+
+#[test]
+fn test_wave_infamy_tracks_step_kills_and_resets_between_waves() {
+    use tomb_of_heroes_core::necro::UndeadKind;
+
+    let mut world = LogicWorld::new(GameConfig::default(), DungeonMasterSeed(2026));
+    let floor_grid = FloorGrid::new_with_bounds(FloorId(0), GridCoord::new(0, 0), 10, 10, true);
+    world.dungeon_mut().add_floor(floor_grid);
+    world.set_spawn_point(WorldCoord::new(FloorId(0), GridCoord::new(1, 1)));
+    world.heart_mut().position = WorldCoord::new(FloorId(0), GridCoord::new(8, 8));
+
+    // Wave 1: 3 heroes spawn at (1, 1). Place lethal minions next to spawn.
+    world.start_incursion();
+    assert_eq!(world.heroes().len(), 3);
+    for id in world.heroes().keys().copied().collect::<Vec<_>>() {
+        if let Some(h) = world.hero_mut(id) {
+            h.current_hp = 5;
+        }
+    }
+    let _ = world.spawn_minion(
+        UndeadKind::SkeletonGuardian,
+        WorldCoord::new(FloorId(0), GridCoord::new(1, 2)),
+    );
+    let _ = world.spawn_minion(
+        UndeadKind::SkeletonGuardian,
+        WorldCoord::new(FloorId(0), GridCoord::new(2, 1)),
+    );
+    let _ = world.spawn_minion(
+        UndeadKind::SkeletonGuardian,
+        WorldCoord::new(FloorId(0), GridCoord::new(2, 2)),
+    );
+
+    // Run until Wave 1 resolves via real step() death sequences
+    for _ in 0..10 {
+        world.step();
+        if world.campaign().phase == WavePhase::Debriefing {
+            break;
+        }
+    }
+
+    assert_eq!(world.campaign().phase, WavePhase::Debriefing);
+    assert_eq!(world.campaign().wave_killed, 3);
+    assert!(world.campaign().infamy >= 150);
+
+    let wave1_infamy = world.campaign().infamy;
+    world.campaign_mut().advance_to_next_wave();
+    assert_eq!(world.campaign().current_wave, 2);
+
+    // Simulate an unhurt escape in Wave 1 counter check: starting Wave 2 resets wave counters
+    world.campaign_mut().record_wave_escape(true);
+    world.start_incursion();
+    assert_eq!(world.campaign().wave_killed, 0);
+    assert_eq!(world.campaign().wave_panic_deaths, 0);
+    assert_eq!(world.campaign().wave_escaped_unhurt, 0);
+    assert_eq!(world.campaign().infamy, wave1_infamy);
+}
+
+#[test]
+fn test_start_incursion_uses_procedural_dungeon_spawn_and_heart() {
+    use tomb_of_heroes_core::config::TopologyConfig;
+    use tomb_of_heroes_core::topology::gen::{generate_procedural_dungeon, DungeonGeneratorConfig};
+
+    let gen_cfg = DungeonGeneratorConfig::default();
+    let topo_cfg = TopologyConfig::default();
+    let gen_res = generate_procedural_dungeon(DungeonMasterSeed(42), &gen_cfg, &topo_cfg);
+    assert!(gen_res.is_ok());
+    let Ok(gen) = gen_res else {
+        return;
+    };
+    let expected_spawn = gen.spawn_point;
+    let expected_heart = gen.dungeon_heart;
+
+    let mut world = LogicWorld::new(GameConfig::default(), DungeonMasterSeed(42));
+    world.apply_generated_dungeon(gen);
+    world.start_incursion();
+
+    assert_eq!(world.heroes().len(), 3);
+    for hero in world.heroes().values() {
+        assert_eq!(hero.position, expected_spawn);
+        assert_eq!(hero.target_destination, Some(expected_heart));
+        assert!(world.dungeon().is_passable(hero.position));
+    }
+
+    // Advance enough ticks for heroes to move away from spawn
+    for _ in 0..20 {
+        world.step();
+    }
+    let moved_count = world
+        .heroes()
+        .values()
+        .filter(|h| h.position != expected_spawn)
+        .count();
+    assert!(moved_count > 0);
+}

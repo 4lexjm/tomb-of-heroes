@@ -106,3 +106,22 @@ fn test_guild_roster_rank_5_honorable_retirement() {
     // Not added to active dungeon expedition roster
     assert_eq!(roster.len(), 0);
 }
+
+#[test]
+fn test_guild_roster_zero_capacity_does_not_panic() {
+    let config = GameConfig::default();
+    let mut roster = GuildRoster::new(0);
+    let vet = VeteranProfile::new(
+        LogicId(1),
+        100,
+        HeroClass::Warrior,
+        1,
+        1,
+        vec![],
+        vec![],
+        None,
+    );
+    let outcome = roster.register(vet, &config.intel);
+    assert_eq!(outcome, RosterOutcome::HonorablyRetired);
+    assert!(roster.is_empty());
+}

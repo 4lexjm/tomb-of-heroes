@@ -52,6 +52,15 @@ pub struct ThreatDirector {
     pub preparation_ticks_remaining: Option<u64>,
     /// Number of heroes spawned in the current active incursion.
     pub active_incursion_heroes_count: u32,
+    /// Heroes killed during the current active wave.
+    #[serde(default)]
+    pub wave_killed: u32,
+    /// Heroes who died while panicked during the current active wave.
+    #[serde(default)]
+    pub wave_panic_deaths: u32,
+    /// Heroes who escaped unhurt during the current active wave.
+    #[serde(default)]
+    pub wave_escaped_unhurt: u32,
 }
 
 impl ThreatDirector {
@@ -74,6 +83,31 @@ impl ThreatDirector {
             escaped_veterans: Vec::new(),
             preparation_ticks_remaining: Some(Self::DEFAULT_PREPARATION_TICKS),
             active_incursion_heroes_count: 0,
+            wave_killed: 0,
+            wave_panic_deaths: 0,
+            wave_escaped_unhurt: 0,
+        }
+    }
+
+    /// Resets per-wave combat outcome counters before starting a new wave.
+    pub fn reset_wave_counters(&mut self) {
+        self.wave_killed = 0;
+        self.wave_panic_deaths = 0;
+        self.wave_escaped_unhurt = 0;
+    }
+
+    /// Records a hero kill belonging to the current wave.
+    pub fn record_wave_kill(&mut self, was_panicked: bool) {
+        self.wave_killed = self.wave_killed.saturating_add(1);
+        if was_panicked {
+            self.wave_panic_deaths = self.wave_panic_deaths.saturating_add(1);
+        }
+    }
+
+    /// Records a hero escape belonging to the current wave.
+    pub fn record_wave_escape(&mut self, unhurt: bool) {
+        if unhurt {
+            self.wave_escaped_unhurt = self.wave_escaped_unhurt.saturating_add(1);
         }
     }
 
@@ -124,49 +158,57 @@ impl ThreatDirector {
             ],
         };
 
+        self.reset_wave_counters();
         let rank: u8 = (wave as u8).clamp(1, 5);
 
         for (idx, &class) in class_templates.iter().enumerate() {
             // Allocate stable ID or reuse veteran ID
             let is_first = idx == 0;
-            let hero_id = if is_first && wave >= 3 && !self.escaped_veterans.is_empty() {
-                self.escaped_veterans[0].veteran_id
+            let reintegrated_veteran = if is_first && wave >= 3 && !self.escaped_veterans.is_empty()
+            {
+                Some(self.escaped_veterans.remove(0))
             } else {
-                match id_generator.allocate() {
-                    Ok(id) => id,
-                    Err(_) => LogicId(1_000_000 + (wave as u64 * 100) + idx as u64),
-                }
+                None
             };
 
-            let mut hero = ChronoHero::new_ordinary(hero_id, class, spawn_coord);
+            let (hero_id, effective_class, effective_rank, trauma_traits) =
+                if let Some(veteran) = reintegrated_veteran {
+                    (
+                        veteran.veteran_id,
+                        veteran.hero_class,
+                        veteran.rank.max(rank),
+                        veteran.trauma_traits,
+                    )
+                } else {
+                    let id = match id_generator.allocate() {
+                        Ok(id) => id,
+                        Err(_) => LogicId(1_000_000 + (wave as u64 * 100) + idx as u64),
+                    };
+                    (id, class, rank, Vec::new())
+                };
+
+            let mut hero = ChronoHero::new_ordinary(hero_id, effective_class, spawn_coord);
             hero.target_destination = Some(target_destination);
             hero.state = HeroState::Infiltrating;
-            hero.rank = rank;
+            hero.rank = effective_rank;
+            hero.trauma_traits = trauma_traits;
+            if is_first {
+                hero.is_leader = true;
+            }
 
             // Apply rank progression stat multipliers
             // Rank 2: +15% HP, +500 BPS armor
             // Rank 3: +30% HP, +1000 BPS armor
             // Rank 4: +45% HP, +1500 BPS armor
             // Rank 5: +60% HP, +2000 BPS armor
-            let hp_bonus_pct = (rank.saturating_sub(1) as u32) * 15;
-            let armor_bonus_bps = (rank.saturating_sub(1) as u32) * 500;
+            let hp_bonus_pct = (effective_rank.saturating_sub(1) as u32) * 15;
+            let armor_bonus_bps = (effective_rank.saturating_sub(1) as u32) * 500;
             let scaled_hp = hero
                 .max_hp
                 .saturating_add((hero.max_hp * hp_bonus_pct) / 100);
             hero.max_hp = scaled_hp;
             hero.current_hp = scaled_hp;
             hero.armor_bps = BasisPoints(hero.armor_bps.0.saturating_add(armor_bonus_bps));
-
-            // Integrate escaped veteran if applicable
-            if is_first && wave >= 3 && !self.escaped_veterans.is_empty() {
-                let veteran = self.escaped_veterans.remove(0);
-                hero.hero_class = veteran.hero_class;
-                hero.rank = veteran.rank.max(rank);
-                hero.trauma_traits = veteran.trauma_traits;
-                hero.is_leader = true;
-            } else if is_first {
-                hero.is_leader = true;
-            }
 
             // Wave 5 Boss: Grand Master
             if wave >= 5 && is_first {

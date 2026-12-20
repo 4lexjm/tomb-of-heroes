@@ -19,6 +19,8 @@ use bevy::transform::components::Transform;
 use bevy::window::{PrimaryWindow, Window};
 use bevy_egui::EguiContexts;
 
+use crate::render::grid_to_world;
+use crate::simulation::WorldSimulation;
 use crate::viewport::{compute_pixel_perfect_scale, ViewportGeometry, LOGICAL_WIDTH_MIN};
 
 /// Component tagging the active 2D pixel camera.
@@ -77,13 +79,13 @@ impl Plugin for PixelCameraPlugin {
 }
 
 /// Spawns the 2D orthographic camera with nearest-neighbor projection settings.
-pub fn setup_pixel_camera_system(mut commands: Commands) {
-    // Center of 24x24 tilemap: 12 * 16.0 = 192.0, -12 * 16.0 = -192.0
-    commands.spawn((
-        Camera2d,
-        PixelCamera,
-        Transform::from_xyz(192.0, -192.0, 999.0),
-    ));
+pub fn setup_pixel_camera_system(mut commands: Commands, simulation: Option<Res<WorldSimulation>>) {
+    // Center on procedural spawn point (fallback to center of 24x24 tilemap)
+    let pos = simulation.map_or_else(
+        || bevy::math::Vec3::new(192.0, -192.0, 999.0),
+        |sim| grid_to_world(sim.spawn_point().coord, 999.0),
+    );
+    commands.spawn((Camera2d, PixelCamera, Transform::from_translation(pos)));
 }
 
 /// Computes integer scaling and configures the camera's orthographic scale.
@@ -124,8 +126,15 @@ pub fn camera_touch_navigation_system(
     mut touch_events: EventReader<TouchInput>,
     mut tracking: ResMut<TouchTrackingState>,
     mut settings: ResMut<CameraSettings>,
+    mut contexts: EguiContexts,
     mut camera_query: Query<(&mut Transform, &OrthographicProjection), With<PixelCamera>>,
 ) {
+    let ctx = contexts.ctx_mut();
+    if ctx.wants_pointer_input() || ctx.is_pointer_over_area() {
+        touch_events.clear();
+        return;
+    }
+
     let Ok((mut transform, projection)) = camera_query.get_single_mut() else {
         return;
     };
@@ -222,7 +231,7 @@ pub fn camera_desktop_navigation_system(
         transform.translation.y += delta.y;
     }
 
-    // Mouse Drag Pan (Left or Middle click held)
+    // Mouse Drag Pan (Middle or Right click held)
     if mouse_button.pressed(MouseButton::Middle) || mouse_button.pressed(MouseButton::Right) {
         for ev in mouse_motion.read() {
             let world_dx = -ev.delta.x * projection.scale;
