@@ -157,11 +157,7 @@ pub fn should_squad_retreat(squad: &Squad, config: &RetreatConfig) -> bool {
     }
 
     // Condition 3: Majority of living squad in Blind Panic (> 50%)
-    if living_members > 0 && blind_panic_members.saturating_mul(2) > living_members {
-        return true;
-    }
-
-    false
+    living_members > 0 && blind_panic_members.saturating_mul(2) > living_members
 }
 
 /// Computes the retreat speed bonus in basis points.

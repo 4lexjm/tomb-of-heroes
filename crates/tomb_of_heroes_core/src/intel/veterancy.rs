@@ -227,19 +227,8 @@ impl GuildRoster {
             let is_worse = match worst {
                 None => true,
                 Some((_, lowest_ratio, oldest_tick, lowest_id)) => {
-                    if candidate_ratio < lowest_ratio {
-                        true
-                    } else if candidate_ratio == lowest_ratio {
-                        if candidate_tick < oldest_tick {
-                            true
-                        } else if candidate_tick == oldest_tick {
-                            candidate_id < lowest_id
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
+                    (candidate_ratio, candidate_tick, candidate_id)
+                        < (lowest_ratio, oldest_tick, lowest_id)
                 }
             };
 

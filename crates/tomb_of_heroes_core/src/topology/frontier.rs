@@ -96,26 +96,17 @@ pub fn evaluate_exploration_frontiers_with_config(
             let is_better = match best_candidate {
                 None => true,
                 Some((best_score, best_dist, best_coord)) => {
-                    if score > best_score {
-                        true
-                    } else if score == best_score {
-                        // Tie breaker: prefer smaller distance, then smaller y, then smaller x
-                        if dist < best_dist {
-                            true
-                        } else if dist == best_dist {
-                            if coord.y < best_coord.y {
-                                true
-                            } else if coord.y == best_coord.y {
-                                coord.x < best_coord.x
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
+                    (
+                        score,
+                        core::cmp::Reverse(dist),
+                        core::cmp::Reverse(coord.y),
+                        core::cmp::Reverse(coord.x),
+                    ) > (
+                        best_score,
+                        core::cmp::Reverse(best_dist),
+                        core::cmp::Reverse(best_coord.y),
+                        core::cmp::Reverse(best_coord.x),
+                    )
                 }
             };
 

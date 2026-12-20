@@ -78,6 +78,21 @@ fn test_android_cargo_metadata_has_correct_name_and_icon() -> Result<(), Box<dyn
         "Activity label must be 'Tomb of Heroes'"
     );
 
+    // 6. Ensure cargo-apk forbidden overrides (version_name / version_code) are absent
+    let android_section = content
+        .split("[package.metadata.android]")
+        .nth(1)
+        .unwrap_or_default();
+    let android_section_content = android_section.split('[').next().unwrap_or_default();
+    assert!(
+        !android_section_content.contains("version_name"),
+        "[package.metadata.android] must not define version_name (cargo-apk derives it from workspace version)"
+    );
+    assert!(
+        !android_section_content.contains("version_code"),
+        "[package.metadata.android] must not define version_code (cargo-apk derives it from workspace version)"
+    );
+
     Ok(())
 }
 

@@ -25,18 +25,22 @@ def get_workspace_version(cargo_toml_path: Path) -> str:
 def update_android_manifest(app_cargo_toml_path: Path, build_num: int) -> None:
     content = app_cargo_toml_path.read_text(encoding="utf-8")
 
-    # Check if version_code already exists under [package.metadata.android]
-    if re.search(r'version_code\s*=', content):
-        content = re.sub(r'version_code\s*=\s*\d+', f'version_code = {build_num}', content)
-    else:
-        content = re.sub(
-            r'(\[package\.metadata\.android\])',
-            f'\\1\nversion_code = {build_num}',
-            content
-        )
+    # cargo-apk 0.10+ panics if version_code or version_name are set under [package.metadata.android];
+    # it derives both automatically from [workspace.package].version.
+    updated = re.sub(r'^\s*version_code\s*=.*\r?\n', '', content, flags=re.MULTILINE)
+    updated = re.sub(r'^\s*version_name\s*=.*\r?\n', '', updated, flags=re.MULTILINE)
 
-    app_cargo_toml_path.write_text(content, encoding="utf-8")
-    print(f"Updated Android metadata in {app_cargo_toml_path}: versionCode={build_num}")
+    if updated != content:
+        app_cargo_toml_path.write_text(updated, encoding="utf-8")
+        print(
+            f"Removed forbidden version_code/version_name overrides from {app_cargo_toml_path} "
+            f"(build {build_num}; cargo-apk derives both from [workspace.package].version)"
+        )
+    else:
+        print(
+            f"Android metadata in {app_cargo_toml_path} already clean for cargo-apk "
+            f"(build {build_num}; versionCode/versionName derived from [workspace.package].version)"
+        )
 
 
 def update_ios_plist(plist_path: Path, build_num: int, base_version: str) -> None:

@@ -962,11 +962,7 @@ pub fn hud_placement_execution_system(
                 || world_coord == simulation.heart().position
                 || !simulation.dungeon().links_at(world_coord).is_empty();
             if !is_protected {
-                let can_apply = if is_passable {
-                    simulation.world_mut().try_spend_mana(10)
-                } else {
-                    true
-                };
+                let can_apply = !is_passable || simulation.world_mut().try_spend_mana(10);
                 if can_apply {
                     let new_passable = !is_passable;
                     let new_opacity = if new_passable {
