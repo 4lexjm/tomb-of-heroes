@@ -153,6 +153,13 @@ jobs:
       - name: Inject iOS Build Metadata
         run: python3 scripts/inject_build_metadata.py --build-number ${{ github.run_number }} --sha ${{ github.sha }}
 
+      - name: Configure Bindgen Clang Args for iOS SDKs
+        run: |
+          IOS_SIM_SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          IOS_DEV_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios_sim=--target=arm64-apple-ios-simulator -isysroot \"${IOS_SIM_SDK}\"" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios=--target=arm64-apple-ios -isysroot \"${IOS_DEV_SDK}\"" >> "$GITHUB_ENV"
+
       - name: Build for iOS Simulator (aarch64-apple-ios-sim)
         run: cargo build --package tomb_of_heroes_app --bin tomb_of_heroes_app --target aarch64-apple-ios-sim --release
 
