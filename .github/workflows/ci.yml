@@ -131,7 +131,7 @@ jobs:
   build-ios-artifacts:
     name: Build iOS Artifacts (Simulator & Device)
     needs: validate-specs-and-core
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       IPHONEOS_DEPLOYMENT_TARGET: "15.0"
 
