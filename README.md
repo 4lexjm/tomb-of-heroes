@@ -1,5 +1,7 @@
 # ⚰️ Tomb of Heroes: Tactical Keep Master
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/4lexjm/tomb-of-heroes/badge)](https://scorecard.dev/viewer/?uri=github.com/4lexjm/tomb-of-heroes)
+
 > *You are not the hero. You are the dungeon.*
 
 A deterministic, reverse dungeon-crawler for **Android & iOS** (solo, offline). You design, maintain, and evolve a tactical keep to stop increasingly organized incursions of adventuring parties — who remember their deaths, learn from them, and come back stronger.
