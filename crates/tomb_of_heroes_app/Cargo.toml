@@ -28,7 +28,7 @@ path = "src/bin/generate_assets.rs"
 # ──────────────────────────────────────────────────────────────────────────────
 [dependencies]
 tomb_of_heroes_core = { path = "../tomb_of_heroes_core" }
-bevy_egui = "0.31"
+bevy_egui = "0.33"
 serde = { workspace = true }
 serde_json = { workspace = true }
 zstd = { workspace = true }
